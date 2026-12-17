@@ -1,0 +1,64 @@
+-- 旧库先按需执行 upgrade_scheduler_job.sql、upgrade_job_outbox.sql、upgrade_job_execution.sql，再用本脚本补齐表。
+CREATE TABLE IF NOT EXISTS scheduler_job (
+    job_id BIGINT NOT NULL AUTO_INCREMENT COMMENT '任务编号',
+    job_name VARCHAR(128) NOT NULL COMMENT '任务名称',
+    cron_expression VARCHAR(128) NOT NULL COMMENT '按上海时间计算的六段 Cron 表达式',
+    next_fire_time DATETIME(0) NOT NULL COMMENT '下次计划时间，按 UTC 存储，精确到秒',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE COMMENT '是否允许调度',
+    version BIGINT NOT NULL DEFAULT 0 COMMENT '抢占时校验的版本号，由更新语句显式递增',
+    PRIMARY KEY (job_id),
+    INDEX idx_scheduler_job_due (enabled, next_fire_time, job_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '任务定义和下一次调度计划';
+
+CREATE TABLE IF NOT EXISTS job_execution (
+    execution_id BIGINT NOT NULL AUTO_INCREMENT COMMENT '本次执行编号',
+    job_id BIGINT NOT NULL COMMENT '任务编号',
+    job_name VARCHAR(128) NOT NULL COMMENT '触发时的任务名称',
+    scheduled_time DATETIME(0) NOT NULL COMMENT '原计划时间，UTC',
+    status VARCHAR(24) NOT NULL COMMENT 'WAITING、RUNNING、SUCCESS、RETRY_WAIT、FAILED 或 CANCELLED',
+    current_attempt INT NOT NULL COMMENT '当前尝试编号，从 1 开始',
+    shard_id INT NOT NULL DEFAULT 0 COMMENT '执行所属分片，未分片时为 0',
+    next_retry_time DATETIME(6) NULL COMMENT '允许安排下一次业务尝试的时间，UTC',
+    created_at DATETIME(6) NOT NULL COMMENT '写入执行记录的时间，UTC',
+    PRIMARY KEY (execution_id),
+    UNIQUE KEY uk_job_execution_time (job_id, scheduled_time),
+    INDEX idx_job_execution_retry (shard_id, status, next_retry_time, execution_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '每次计划触发对应的执行记录';
+
+CREATE TABLE IF NOT EXISTS job_attempt (
+    execution_id BIGINT NOT NULL COMMENT '本次执行编号',
+    attempt_no INT NOT NULL COMMENT '执行尝试编号',
+    shard_id INT NOT NULL COMMENT '领取时复制的执行分片',
+    executor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '执行器实例编号',
+    claimed_at DATETIME(6) NOT NULL COMMENT '领取时间，UTC',
+    lease_until DATETIME(6) NOT NULL COMMENT '执行租约截止时间，UTC',
+    max_run_until DATETIME(6) NOT NULL COMMENT '本次尝试最长运行截止时间，UTC',
+    finished_at DATETIME(6) NULL COMMENT '结束时间，未结束时为空，UTC',
+    result VARCHAR(24) NULL COMMENT '尝试结果，成功 SUCCESS，失败 FAILED',
+    error_message VARCHAR(512) NULL COMMENT '失败原因',
+    PRIMARY KEY (execution_id, attempt_no),
+    INDEX idx_job_attempt_timeout (shard_id, finished_at, lease_until)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '执行尝试、执行租约及处理结果';
+
+CREATE TABLE IF NOT EXISTS job_outbox (
+    message_id BIGINT NOT NULL AUTO_INCREMENT COMMENT '消息编号，重投时复用',
+    execution_id BIGINT NOT NULL COMMENT '待执行的记录编号',
+    attempt_no INT NOT NULL COMMENT '本次消息对应的尝试编号',
+    status VARCHAR(24) NOT NULL COMMENT 'PENDING 待发，CLAIMED 领取中，SENT 已确认发布',
+    created_at DATETIME(6) NOT NULL COMMENT '写入待发消息的时间，UTC',
+    claim_token CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL COMMENT '本轮领取凭证',
+    lease_until DATETIME(6) NULL COMMENT '领取租约截止时间，UTC',
+    failure_count BIGINT NOT NULL DEFAULT 0 COMMENT '连续发布失败次数',
+    last_error VARCHAR(512) NULL COMMENT '最近一次发布失败原因',
+    next_send_at DATETIME(6) NULL COMMENT '发布失败后允许重发的时间，UTC',
+    sent_at DATETIME(6) NULL COMMENT '确认发布并写回的时间，UTC',
+    dispatch_at DATETIME(6) GENERATED ALWAYS AS (
+        CASE status
+            WHEN 'PENDING' THEN COALESCE(next_send_at, created_at)
+            WHEN 'CLAIMED' THEN lease_until
+        END
+    ) VIRTUAL COMMENT '下一次可领取时间，已发送消息为空',
+    PRIMARY KEY (message_id),
+    UNIQUE KEY uk_job_outbox_attempt (execution_id, attempt_no),
+    INDEX idx_job_outbox_dispatch (dispatch_at, message_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '事务内写入的待发执行消息';

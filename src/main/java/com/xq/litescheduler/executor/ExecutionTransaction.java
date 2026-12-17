@@ -1,0 +1,227 @@
+package com.xq.litescheduler.executor;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+
+/** 在 MySQL 短事务中领取执行尝试，实例重启时重新生成执行器编号。 */
+@Component
+public class ExecutionTransaction {
+
+    private final JdbcClient jdbcClient;
+    private final String executorId = UUID.randomUUID().toString();
+    private final int leaseSeconds;
+    private final int maxRunSeconds;
+    private final int retryBaseSeconds;
+
+    /**
+     * 设置事务客户端和执行租约参数。
+     *
+     * @param jdbcClient 参与 Spring 事务的数据库客户端
+     * @param leaseSeconds 每次领取或续租的有效秒数
+     * @param maxRunSeconds 从领取开始计算的最长运行秒数
+     * @param retryBaseSeconds 首次业务重试的基础等待秒数
+     */
+    public ExecutionTransaction(JdbcClient jdbcClient,
+                                @Value("${litescheduler.executor.lease-seconds:30}") int leaseSeconds,
+                                @Value("${litescheduler.executor.max-run-seconds:300}") int maxRunSeconds,
+                                @Value("${litescheduler.executor.retry-base-seconds:5}") int retryBaseSeconds) {
+        if (leaseSeconds <= 0 || maxRunSeconds <= 0 || retryBaseSeconds <= 0) {
+            throw new IllegalArgumentException("执行租约、最长运行时间和业务重试基础间隔必须为正数");
+        }
+        this.jdbcClient = jdbcClient;
+        this.leaseSeconds = leaseSeconds;
+        this.maxRunSeconds = maxRunSeconds;
+        this.retryBaseSeconds = retryBaseSeconds;
+    }
+
+    /** 启动消费前检查执行和尝试表，防止旧库收到消息后陷入等待。无入参，无返回值。 */
+    public void CheckSchema() {
+        jdbcClient.sql("""
+                SELECT e.execution_id, e.job_id, e.job_name, e.scheduled_time, e.status, e.current_attempt,
+                       e.shard_id, e.next_retry_time, a.execution_id, a.attempt_no, a.shard_id, a.executor_id,
+                       a.claimed_at, a.lease_until, a.max_run_until, a.finished_at, a.result, a.error_message,
+                       o.message_id, o.execution_id, o.attempt_no
+                FROM job_execution e, job_attempt a, job_outbox o LIMIT 0
+                """).query().listOfRows();
+    }
+
+    /**
+     * 只有成功将当前尝试从 WAITING 改为 RUNNING 的实例才登记租约并取出原始快照。
+     *
+     * @param message 队列收到的执行消息
+     * @return 事务提交后可执行的快照，旧消息或重复投递返回空
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Optional<JobExecution> Claim(ExecutionMessage message) {
+        boolean matches = jdbcClient.sql("""
+                SELECT EXISTS (SELECT 1 FROM job_outbox
+                               WHERE message_id = ? AND execution_id = ? AND attempt_no = ?)
+                """).params(message.messageId(), message.executionId(), message.attemptNo())
+                .query(Boolean.class).single();
+        if (!matches) {
+            throw new InvalidExecutionMessageException("三个编号与 job_outbox 不匹配");
+        }
+        // 竞争未命中后锁定并重读已提交状态，仍在等待本次尝试时重新领取。
+        while (true) {
+            int updated = jdbcClient.sql("""
+                    UPDATE job_execution SET status = 'RUNNING'
+                    WHERE execution_id = ? AND status = 'WAITING' AND current_attempt = ?
+                    """).params(message.executionId(), message.attemptNo()).update();
+            if (updated == 1) {
+                break;
+            }
+            Optional<Boolean> waiting = jdbcClient.sql("""
+                    SELECT status = 'WAITING' AND current_attempt = ?
+                    FROM job_execution WHERE execution_id = ? FOR UPDATE
+                    """).params(message.attemptNo(), message.executionId()).query(Boolean.class).optional();
+            if (waiting.isEmpty()) {
+                throw new InvalidExecutionMessageException("job_outbox 对应的执行不存在");
+            }
+            if (!waiting.get()) {
+                return Optional.empty();
+            }
+        }
+        jdbcClient.sql("""
+                INSERT INTO job_attempt (execution_id, attempt_no, shard_id, executor_id,
+                                         claimed_at, lease_until, max_run_until)
+                SELECT execution_id, current_attempt, shard_id, ?, UTC_TIMESTAMP(6),
+                       UTC_TIMESTAMP(6) + INTERVAL ? SECOND, UTC_TIMESTAMP(6) + INTERVAL ? SECOND
+                FROM job_execution WHERE execution_id = ?
+                """).params(executorId, Math.min(leaseSeconds, maxRunSeconds), maxRunSeconds,
+                        message.executionId()).update();
+        JobExecution jobExecution = jdbcClient.sql("""
+                SELECT job_id, job_name, scheduled_time FROM job_execution WHERE execution_id = ?
+                """).param(message.executionId()).query(new RowMapper<JobExecution>() {
+            /** 将结果集当前行的 UTC 计划时间还原为执行快照，行号由 JDBC 提供。 */
+            @Override
+            public JobExecution mapRow(ResultSet resultSet, int rowNumber) throws SQLException {
+                LocalDateTime scheduledTime = resultSet.getObject("scheduled_time", LocalDateTime.class);
+                return new JobExecution(resultSet.getLong("job_id"), resultSet.getString("job_name"),
+                        scheduledTime.toInstant(ZoneOffset.UTC));
+            }
+        }).single();
+        return Optional.of(jobExecution);
+    }
+
+    /**
+     * 按执行、尝试的顺序锁定当前记录。等到两把锁都拿到后，再用下一条语句的数据库时间判断租约。
+     *
+     * @param message 本轮消息
+     * @return 本实例仍持有未结束的当前尝试时返回 true，尚未检查到期时间
+     */
+    private boolean LockCurrentAttempt(ExecutionMessage message) {
+        boolean running = jdbcClient.sql("""
+                SELECT status = 'RUNNING' AND current_attempt = ?
+                FROM job_execution WHERE execution_id = ? FOR UPDATE
+                """).params(message.attemptNo(), message.executionId()).query(Boolean.class).optional().orElse(false);
+        if (!running) {
+            return false;
+        }
+        return jdbcClient.sql("""
+                SELECT executor_id = ? AND finished_at IS NULL
+                FROM job_attempt WHERE execution_id = ? AND attempt_no = ? FOR UPDATE
+                """).params(executorId, message.executionId(), message.attemptNo())
+                .query(Boolean.class).optional().orElse(false);
+    }
+
+    /**
+     * 按数据库已提交状态核对本轮执行权。
+     *
+     * @param message 本轮消息
+     * @return 当前执行、尝试、实例和两个截止时间都有效时返回 true
+     */
+    public boolean IsActive(ExecutionMessage message) {
+        return jdbcClient.sql("""
+                SELECT EXISTS (
+                    SELECT 1 FROM job_execution e JOIN job_attempt a
+                      ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
+                    WHERE e.execution_id = ? AND e.status = 'RUNNING' AND a.attempt_no = ?
+                      AND a.executor_id = ? AND a.finished_at IS NULL
+                      AND a.lease_until > UTC_TIMESTAMP(6) AND a.max_run_until > UTC_TIMESTAMP(6)
+                )
+                """).params(message.executionId(), message.attemptNo(), executorId).query(Boolean.class).single();
+    }
+
+    /**
+     * 在最长运行期限内延长仍有效的执行租约。
+     *
+     * @param message 需要续租的消息
+     * @return 续租成功或已达到上限但仍有效时返回 true
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public boolean Renew(ExecutionMessage message) {
+        if (!LockCurrentAttempt(message)) {
+            return false;
+        }
+        int updated = jdbcClient.sql("""
+                UPDATE job_attempt
+                SET lease_until = LEAST(max_run_until, UTC_TIMESTAMP(6) + INTERVAL ? SECOND)
+                WHERE execution_id = ? AND attempt_no = ?
+                  AND lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)
+                """).params(leaseSeconds, message.executionId(), message.attemptNo()).update();
+        // 截止时间已封顶时，部分 JDBC 配置只返回实际改变的行数。
+        return updated == 1 || IsActive(message);
+    }
+
+    /**
+     * 同一事务内结束当前尝试并更新执行，两项写入一起提交。
+     *
+     * @param message 本轮消息
+     * @param failure 业务异常，成功时为空
+     * @return 写回成功返回 true，执行权失效时返回 false
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public boolean Finish(ExecutionMessage message, Throwable failure) {
+        if (!LockCurrentAttempt(message)) {
+            return false;
+        }
+        String result = "SUCCESS";
+        String error = null;
+        if (failure != null) {
+            result = "FAILED";
+            error = failure.toString();
+        }
+        int finished = jdbcClient.sql("""
+                UPDATE job_attempt SET finished_at = UTC_TIMESTAMP(6), result = ?, error_message = LEFT(?, 512)
+                WHERE execution_id = ? AND attempt_no = ?
+                  AND lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)
+                """).params(result, error, message.executionId(), message.attemptNo()).update();
+        if (finished == 0) {
+            return false;
+        }
+        String status = result;
+        Long retryDelayMicros = null;
+        if (failure != null && !(failure instanceof IllegalArgumentException) && message.attemptNo() < 3) {
+            status = "RETRY_WAIT";
+            int jitterMillis = ThreadLocalRandom.current().nextInt(1, 501);
+            retryDelayMicros = retryBaseSeconds * 1_000_000L * message.attemptNo() + jitterMillis * 1000L;
+        }
+        int updated = jdbcClient.sql("""
+                UPDATE job_execution e JOIN job_attempt a
+                  ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
+                SET e.status = ?, e.next_retry_time = TIMESTAMPADD(MICROSECOND, ?, a.finished_at)
+                WHERE e.execution_id = ? AND e.status = 'RUNNING' AND e.current_attempt = ?
+                """).params(status, retryDelayMicros, message.executionId(), message.attemptNo()).update();
+        if (updated != 1) {
+            throw new IllegalStateException("执行状态写回失败，回滚本次尝试结果");
+        }
+        return true;
+    }
+
+    /** 返回每次续租前最多等待的毫秒数，按较短期限的三分之一计算。无入参。 */
+    public long RenewalIntervalMillis() {
+        return Math.min(leaseSeconds, maxRunSeconds) * 1000L / 3;
+    }
+}
