@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS job_attempt (
     attempt_no INT NOT NULL COMMENT '执行尝试编号',
     shard_id INT NOT NULL COMMENT '领取时复制的执行分片',
     executor_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '执行器实例编号',
+    delivery_token CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '领取提交结果不明时核对本次投递',
     claimed_at DATETIME(6) NOT NULL COMMENT '领取时间，UTC',
     lease_until DATETIME(6) NOT NULL COMMENT '执行租约截止时间，UTC',
     max_run_until DATETIME(6) NOT NULL COMMENT '本次尝试最长运行截止时间，UTC',

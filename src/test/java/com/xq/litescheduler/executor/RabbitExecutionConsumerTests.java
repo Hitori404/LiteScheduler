@@ -1,13 +1,19 @@
 package com.xq.litescheduler.executor;
 
 import com.rabbitmq.client.Channel;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.amqp.core.Message;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -27,12 +33,23 @@ class RabbitExecutionConsumerTests {
             "{\"messageId\":701,\"executionId\":42,\"attemptNo\":1,\"attemptNo\":2}",
             "{\"messageId\":701,\"executionId\":42,\"attemptNo\":1} {}"})
     void RejectMalformedDeliveryWithoutRequeue(String body) throws Exception {
-        RabbitExecutionConsumer consumer = new RabbitExecutionConsumer(new ObjectMapper(), null);
+        ExecutionTransaction transaction = new ExecutionTransaction(mock(JdbcClient.class), 30, 300, 5);
+        RabbitExecutionConsumer consumer = new RabbitExecutionConsumer(new ObjectMapper(), transaction);
         Message delivery = new Message(body.getBytes(StandardCharsets.UTF_8));
         delivery.getMessageProperties().setDeliveryTag(99);
         Channel channel = mock(Channel.class);
         consumer.onMessage(delivery, channel);
         verify(channel).basicReject(99, false);
         verifyNoMoreInteractions(channel);
+    }
+
+    /** 相同投递标签的不同坏消息仍有可区分的内容标识和拒收原因。入参为捕获日志，无返回值。 */
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void IdentifyMalformedMessagesWithoutLoggingTheWholeBody(CapturedOutput output) throws Exception {
+        RejectMalformedDeliveryWithoutRequeue("{\"messageId\":701,\"executionId\":42,\"attemptNo\":1,\"attemptNo\":2}");
+        RejectMalformedDeliveryWithoutRequeue("{\"messageId\":701,\"executionId\":42,\"attemptNo\":1} {}");
+        RejectMalformedDeliveryWithoutRequeue("{\"messageId\":701,\"executionId\":42,\"attemptNo\":{\"private\":true}}");
+        assertThat(output.getAll()).contains("bodyId=", "重复字段", "尾随内容", "messageId=701").doesNotContain("private");
     }
 }

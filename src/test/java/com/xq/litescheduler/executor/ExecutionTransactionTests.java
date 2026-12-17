@@ -10,6 +10,8 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.invocation.InvocationOnMock;
+import org.mockito.stubbing.Answer;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.Queue;
@@ -28,9 +30,13 @@ import tools.jackson.databind.ObjectMapper;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -39,9 +45,12 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -104,21 +113,21 @@ class ExecutionTransactionTests {
         // 分别替换三个编号，确认每次拒绝都保留原尝试。
         for (ExecutionMessage candidate : invalid) {
             try {
-                transaction.Claim(candidate);
+                transaction.Claim(candidate, UUID.randomUUID());
                 fail("应拒绝编号不匹配的消息 " + candidate);
             } catch (InvalidExecutionMessageException expected) {
                 assertThat(expected).hasMessageContaining("job_outbox");
             }
         }
-        assertThat(transaction.Claim(message)).isPresent();
+        assertThat(transaction.Claim(message, UUID.randomUUID())).isPresent();
     }
 
     /** 分发写回前即可领取一次，重投不能重新开始同一次尝试。无入参，无返回值。 */
     @Test
     void ClaimSnapshotOnlyOnceBeforePublisherMarksSent() {
-        assertThat(transaction.Claim(message)).contains(
+        assertThat(transaction.Claim(message, UUID.randomUUID())).contains(
                 new JobExecution(17, "每分钟打印", Instant.parse("2026-12-15T02:00:00Z")));
-        assertThat(transaction.Claim(message)).isEmpty();
+        assertThat(transaction.Claim(message, UUID.randomUUID())).isEmpty();
         assertThat(jdbcClient.sql("""
                 SELECT COUNT(*) FROM job_execution e JOIN job_attempt a ON e.execution_id = a.execution_id
                 WHERE e.status = 'RUNNING' AND a.attempt_no = e.current_attempt AND a.executor_id IS NOT NULL
@@ -129,7 +138,7 @@ class ExecutionTransactionTests {
     /** 续租在最长运行截止处封顶，过期后不能再续。无入参，无返回值。 */
     @Test
     void RenewalStopsAtMaximumRunTimeAndCannotReviveAnExpiredLease() {
-        transaction.Claim(message);
+        transaction.Claim(message, UUID.randomUUID());
         jdbcClient.sql("""
                 UPDATE job_attempt SET lease_until = UTC_TIMESTAMP(6) + INTERVAL 3 SECOND,
                                        max_run_until = UTC_TIMESTAMP(6) + INTERVAL 5 SECOND
@@ -147,13 +156,13 @@ class ExecutionTransactionTests {
     /** 仅持有租约的实例可以写回一次结果，结束后不能续租或重复写回。无入参，无返回值。 */
     @Test
     void OnlyTheCurrentOwnerCanFinishOnce() {
-        transaction.Claim(message);
+        transaction.Claim(message, UUID.randomUUID());
         String owner = jdbcClient.sql("SELECT executor_id FROM job_attempt").query(String.class).single();
         jdbcClient.sql("UPDATE job_attempt SET executor_id = 'other' WHERE execution_id = 42").update();
         assertThat(transaction.Renew(message)).isFalse();
         assertThat(transaction.Finish(message, null)).isFalse();
         assertThat(transaction.IsActive(message)).isFalse();
-        assertThat(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single()).isEqualTo("RUNNING");
+        assertThat(ReadExecutionStatus()).isEqualTo("RUNNING");
         jdbcClient.sql("UPDATE job_attempt SET executor_id = ? WHERE execution_id = 42").param(owner).update();
         assertThat(transaction.Finish(message, null)).isTrue();
         assertThat(transaction.Finish(message, new RuntimeException("迟到的失败"))).isFalse();
@@ -178,7 +187,7 @@ class ExecutionTransactionTests {
         jdbcClient.sql("UPDATE job_execution SET current_attempt = ? WHERE execution_id = 42").param(attemptNo).update();
         jdbcClient.sql("UPDATE job_outbox SET attempt_no = ? WHERE message_id = 701").param(attemptNo).update();
         ExecutionMessage current = new ExecutionMessage(701, 42, attemptNo);
-        transaction.Claim(current);
+        transaction.Claim(current, UUID.randomUUID());
         RuntimeException failure = new RuntimeException("打印失败");
         if (permanent) {
             failure = new IllegalArgumentException("打印失败");
@@ -210,7 +219,7 @@ class ExecutionTransactionTests {
         RabbitExecutionConsumer consumer = new RabbitExecutionConsumer(new ObjectMapper(), transaction);
         Channel channel = mock(Channel.class);
         consumer.onMessage(Delivery(1, 701), channel);
-        assertThat(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single()).isEqualTo("SUCCESS");
+        assertThat(ReadExecutionStatus()).isEqualTo("SUCCESS");
         consumer.onMessage(Delivery(2, 701), channel);
         consumer.onMessage(Delivery(3, 702), channel);
         verify(channel).basicAck(1, false);
@@ -259,7 +268,7 @@ class ExecutionTransactionTests {
         Channel channel = mock(Channel.class);
         consumer.onMessage(Delivery(1, 701), channel);
         assertThat(interrupted.await(1, TimeUnit.SECONDS)).isTrue();
-        assertThat(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single()).isEqualTo("RUNNING");
+        assertThat(ReadExecutionStatus()).isEqualTo("RUNNING");
         assertThat(transaction.IsActive(message)).isFalse();
         verify(channel).basicAck(1, false);
     }
@@ -286,7 +295,7 @@ class ExecutionTransactionTests {
         consumer.onMessage(Delivery(1, 701), channel);
         verify(channel, never()).basicReject(1, false);
         verify(channel).basicAck(1, false);
-        assertThat(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single()).isEqualTo("SUCCESS");
+        assertThat(ReadExecutionStatus()).isEqualTo("SUCCESS");
         assertThat(output.getAll()).containsOnlyOnce("executionId=42 attemptNo=1 jobId=17");
     }
 
@@ -315,13 +324,13 @@ class ExecutionTransactionTests {
             // 等待两次投递出队和结果落库，最多轮询十秒。
             for (int check = 0; check < 100; check++) {
                 if (admin.getQueueInfo(queue.getName()).getMessageCount() == 0
-                        && "SUCCESS".equals(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single())) {
+                        && "SUCCESS".equals(ReadExecutionStatus())) {
                     break;
                 }
                 Thread.sleep(100);
             }
             container.stop();
-            assertThat(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single()).isEqualTo("SUCCESS");
+            assertThat(ReadExecutionStatus()).isEqualTo("SUCCESS");
             assertThat(template.receive(queue.getName(), 500)).isNull();
             assertThat(output.getAll()).containsOnlyOnce("executionId=42 attemptNo=1 jobId=17");
         } finally {
@@ -340,7 +349,7 @@ class ExecutionTransactionTests {
             public Optional<JobExecution> call() throws InterruptedException {
                 ready.countDown();
                 assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-                return transaction.Claim(message);
+                return transaction.Claim(message, UUID.randomUUID());
             }
         };
         try (var workers = Executors.newFixedThreadPool(2)) {
@@ -353,28 +362,32 @@ class ExecutionTransactionTests {
 
     /** 尝试插入冲突时，领取事务必须撤销 RUNNING。无入参，无返回值。 */
     @Test
-    void FailedAttemptInsertRollsBackTheClaim() {
-        transaction.Claim(message);
+    void FailedAttemptInsertRollsBackTheClaim() throws Exception {
+        transaction.Claim(message, UUID.randomUUID());
         jdbcClient.sql("UPDATE job_execution SET status = 'WAITING' WHERE execution_id = 42").update();
         try {
-            transaction.Claim(message);
+            transaction.Claim(message, UUID.randomUUID());
             fail("同一尝试不能插入两次");
         } catch (DuplicateKeyException expected) {
-            assertThat(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single()).isEqualTo("WAITING");
+            assertThat(ReadExecutionStatus()).isEqualTo("WAITING");
         }
+        Channel channel = mock(Channel.class);
+        new RabbitExecutionConsumer(new ObjectMapper(), transaction).onMessage(Delivery(1, 701), channel);
+        verify(channel).basicAck(1, false);
+        assertThat(ReadExecutionStatus()).isEqualTo("WAITING");
     }
 
     /** 当前尝试已变化时，旧投递不能打印或续租，迟到的结果不能覆盖新尝试。无入参，无返回值。 */
     @Test
     void LateResultCannotChangeANewerAttempt() throws Exception {
-        transaction.Claim(message);
+        transaction.Claim(message, UUID.randomUUID());
         jdbcClient.sql("UPDATE job_execution SET current_attempt = 2 WHERE execution_id = 42").update();
         assertThat(transaction.Renew(message)).isFalse();
         assertThat(transaction.Finish(message, null)).isFalse();
         Channel channel = mock(Channel.class);
         new RabbitExecutionConsumer(new ObjectMapper(), transaction).onMessage(Delivery(1, 701), channel);
         verify(channel).basicAck(1, false);
-        assertThat(jdbcClient.sql("SELECT status FROM job_execution").query(String.class).single()).isEqualTo("RUNNING");
+        assertThat(ReadExecutionStatus()).isEqualTo("RUNNING");
     }
 
     /** 业务异常在提交失败记录后确认，保留当前尝试编号。无入参，无返回值。 */
@@ -388,11 +401,117 @@ class ExecutionTransactionTests {
             }
         };
         Channel channel = mock(Channel.class);
+        doAnswer(new Answer<Void>() {
+            /** 在真实确认时点用另一条连接检查已提交结果，入参为通道调用，无返回值。 */
+            @Override
+            public Void answer(InvocationOnMock invocation) throws SQLException {
+                try (Connection connection = dataSource.getConnection();
+                     Statement statement = connection.createStatement();
+                     ResultSet result = statement.executeQuery("""
+                             SELECT e.status, e.current_attempt, a.error_message
+                             FROM job_execution e JOIN job_attempt a ON e.execution_id = a.execution_id
+                             WHERE e.execution_id = 42
+                             """)) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getString("status")).isEqualTo("RETRY_WAIT");
+                    assertThat(result.getInt("current_attempt")).isOne();
+                    assertThat(result.getString("error_message")).endsWith("打印组件暂不可用");
+                }
+                return null;
+            }
+        }).when(channel).basicAck(1, false);
         consumer.onMessage(Delivery(1, 701), channel);
         verify(channel).basicAck(1, false);
-        assertThat(jdbcClient.sql("""
-                SELECT COUNT(*) FROM job_execution e JOIN job_attempt a ON e.execution_id = a.execution_id
-                WHERE e.status = 'RETRY_WAIT' AND e.current_attempt = 1 AND a.error_message LIKE '%打印组件暂不可用'
-                """).query(Long.class).single()).isOne();
+    }
+
+    /** 续租瞬断后剩余租期不足一个周期，数据库恢复就必须续租。无入参，无返回值。 */
+    @Test
+    void RenewImmediatelyAfterDatabaseRecovery() throws Exception {
+        RabbitExecutionConsumer consumer = new RabbitExecutionConsumer(new ObjectMapper(), transaction) {
+            /** 缩短首个租约并模拟首次续租失败，入参为本轮消息和快照，无返回值。 */
+            @Override
+            protected void Print(ExecutionMessage message, JobExecution jobExecution) {
+                jdbcClient.sql("""
+                        UPDATE job_attempt SET lease_until = UTC_TIMESTAMP(6) + INTERVAL 4500000 MICROSECOND
+                        WHERE execution_id = 42
+                        """).update();
+                try {
+                    doThrow(new SQLException("续租连接中断")).doCallRealMethod().when(dataSource).getConnection();
+                    Thread.sleep(5200);
+                } catch (SQLException exception) {
+                    throw new IllegalStateException(exception);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        Channel channel = mock(Channel.class);
+        when(channel.isOpen()).thenReturn(true);
+        consumer.onMessage(Delivery(1, 701), channel);
+        assertThat(ReadExecutionStatus()).isEqualTo("SUCCESS");
+        verify(channel).basicAck(1, false);
+    }
+
+    /** 领取事务已提交但响应丢失时，本次投递继续执行，后续重投跳过。入参为日志，无返回值。 */
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void RecoverCommittedClaimWithoutRunningRedelivery(CapturedOutput output) throws Exception {
+        Connection connection = spy(dataSource.getConnection());
+        doAnswer(new Answer<Void>() {
+            /** 先执行真实 JDBC 提交再模拟响应丢失，入参是提交调用，无返回值。 */
+            @Override
+            public Void answer(InvocationOnMock invocation) throws Throwable {
+                invocation.callRealMethod();
+                throw new SQLException("提交响应丢失");
+            }
+        }).when(connection).commit();
+        doReturn(connection).doCallRealMethod().when(dataSource).getConnection();
+        RabbitExecutionConsumer consumer = new RabbitExecutionConsumer(new ObjectMapper(), transaction);
+        Channel channel = mock(Channel.class);
+        when(channel.isOpen()).thenReturn(true);
+        consumer.onMessage(Delivery(1, 701), channel);
+        consumer.onMessage(Delivery(2, 701), channel);
+        verify(channel).basicAck(1, false);
+        verify(channel).basicAck(2, false);
+        assertThat(ReadExecutionStatus()).isEqualTo("SUCCESS");
+        assertThat(output.getAll()).containsOnlyOnce("executionId=42 attemptNo=1 jobId=17");
+    }
+
+    /** 读取测试准备的执行 42，返回当前状态。无入参。 */
+    private String ReadExecutionStatus() {
+        return jdbcClient.sql("SELECT status FROM job_execution WHERE execution_id = 42").query(String.class).single();
+    }
+
+    /** 续租请求阻塞超过已知租期时仍要中断业务，数据库恢复后才能确认。无入参，无返回值。 */
+    @Test
+    void InterruptWorkAtLeaseDeadlineEvenWhenDatabaseIsBlocked() throws Exception {
+        CountDownLatch interrupted = new CountDownLatch(1);
+        RabbitExecutionConsumer consumer = new RabbitExecutionConsumer(new ObjectMapper(), transaction) {
+            /** 模拟慢业务和阻塞的数据库连接，入参为消息和快照，无返回值。 */
+            @Override
+            protected void Print(ExecutionMessage message, JobExecution jobExecution) {
+                try {
+                    doAnswer(new Answer<Connection>() {
+                        /** 将第一次续租连接延迟到租约过期，入参为 JDBC 调用，返回真实连接。 */
+                        @Override
+                        public Connection answer(InvocationOnMock invocation) throws Throwable {
+                            Thread.sleep(6000);
+                            return (Connection) invocation.callRealMethod();
+                        }
+                    }).doCallRealMethod().when(dataSource).getConnection();
+                    Thread.sleep(7200);
+                } catch (SQLException exception) {
+                    throw new IllegalStateException(exception);
+                } catch (InterruptedException exception) {
+                    interrupted.countDown();
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        Channel channel = mock(Channel.class);
+        consumer.onMessage(Delivery(1, 701), channel);
+        assertThat(interrupted.getCount()).isZero();
+        assertThat(ReadExecutionStatus()).isEqualTo("RUNNING");
+        verify(channel).basicAck(1, false);
     }
 }

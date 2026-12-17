@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Bean;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.TransactionException;
 import tools.jackson.databind.DeserializationFeature;
@@ -21,8 +22,13 @@ import tools.jackson.databind.ObjectReader;
 
 import java.io.IOException;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -84,7 +90,8 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
             Execute(message, channel);
             channel.basicAck(tag, false);
         } catch (InvalidExecutionMessageException exception) {
-            logger.error("拒收执行消息，deliveryTag={}，消息={}，原因={}", tag, message, exception.getMessage());
+            logger.error("拒收执行消息，deliveryTag={}，bodyId={}，消息={}，原因={}",
+                    tag, UUID.nameUUIDFromBytes(delivery.getBody()), message, exception.getMessage());
             channel.basicReject(tag, false);
         }
     }
@@ -96,28 +103,43 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param channel 连接中断时由 RabbitMQ 重投未确认的消息
      */
     private void Execute(ExecutionMessage message, Channel channel) throws IOException, InterruptedException {
+        UUID deliveryToken = UUID.randomUUID();
         JobExecution jobExecution = null;
         FutureTask<Void> work = null;
+        ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
+        ScheduledFuture<?> cancellation = null;
         try {
             // 数据库异常只暂停当前消费，不重新入队，也不重新启动已经执行过的业务。
             while (true) {
                 try {
                     if (jobExecution == null) {
-                        Optional<JobExecution> claimed = transaction.Claim(message);
+                        Optional<JobExecution> claimed = Claim(message, deliveryToken);
                         if (claimed.isEmpty()) {
                             return;
                         }
                         jobExecution = claimed.get();
                     }
-                    if (!transaction.IsActive(message)) {
+                    if (work != null && !work.isDone() && !transaction.Renew(message)) {
+                        work.cancel(true);
+                    }
+                    long checkedAt = System.nanoTime();
+                    long leaseMicros = transaction.RemainingLeaseMicros(message);
+                    if (leaseMicros == 0) {
                         return;
+                    }
+                    long remainingNanos = TimeUnit.MICROSECONDS.toNanos(leaseMicros) - (System.nanoTime() - checkedAt);
+                    if (remainingNanos <= 0 || work != null && work.isCancelled()) {
+                        Thread.sleep(1000);
+                        continue;
                     }
                     if (work == null) {
                         work = StartWork(message, jobExecution);
                     }
-                    if (work.isCancelled()) {
-                        Thread.sleep(1000);
-                    } else if (AwaitResult(message, work)) {
+                    if (cancellation != null) {
+                        cancellation.cancel(false);
+                    }
+                    cancellation = CancelAtDeadline(timer, work, remainingNanos);
+                    if (WaitAndFinish(message, work)) {
                         return;
                     }
                 } catch (DataAccessException | TransactionException exception) {
@@ -129,9 +151,41 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
                 }
             }
         } finally {
+            timer.shutdownNow();
             if (work != null) {
                 work.cancel(true);
             }
+        }
+    }
+
+    /**
+     * 即使数据库调用阻塞，仍按上次确认的期限中断业务。消费确认始终等待数据库核对。
+     *
+     * @param timer 独立于数据库线程的计时器
+     * @param work 仍在处理的业务任务
+     * @param remainingNanos 以数据库为准的剩余纳秒数
+     * @return 续租时可替换的中断计划
+     */
+    private ScheduledFuture<?> CancelAtDeadline(ScheduledExecutorService timer, FutureTask<Void> work, long remainingNanos) {
+        return timer.schedule(new Runnable() {
+            /** 中断尚未完成的任务。无入参，无返回值。 */
+            @Override
+            public void run() {
+                work.cancel(true);
+            }
+        }, remainingNanos, TimeUnit.NANOSECONDS);
+    }
+
+    /** 使用本次投递凭证领取消息，返回可执行的快照。已确认尝试冲突时告警并跳过。 */
+    private Optional<JobExecution> Claim(ExecutionMessage message, UUID deliveryToken) {
+        try {
+            return transaction.Claim(message, deliveryToken);
+        } catch (DuplicateKeyException exception) {
+            if (!transaction.AttemptExists(message)) {
+                throw exception;
+            }
+            logger.error("执行仍为 WAITING 但尝试记录已存在，领取已回滚，跳过重复执行，消息={}", message);
+            return Optional.empty();
         }
     }
 
@@ -149,14 +203,11 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     }
 
     /** 根据消息和业务任务等待一个续租周期，仅结果提交成功时返回 true，其他情况需重查执行权。 */
-    private boolean AwaitResult(ExecutionMessage message, FutureTask<Void> work) throws InterruptedException {
+    private boolean WaitAndFinish(ExecutionMessage message, FutureTask<Void> work) throws InterruptedException {
         Throwable failure = null;
         try {
             work.get(transaction.RenewalIntervalMillis(), TimeUnit.MILLISECONDS);
-        } catch (TimeoutException timeout) {
-            if (!transaction.Renew(message)) {
-                work.cancel(true);
-            }
+        } catch (TimeoutException | CancellationException exception) {
             return false;
         } catch (ExecutionException exception) {
             failure = exception.getCause();

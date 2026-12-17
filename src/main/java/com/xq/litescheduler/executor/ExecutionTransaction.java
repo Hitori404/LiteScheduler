@@ -51,7 +51,7 @@ public class ExecutionTransaction {
         jdbcClient.sql("""
                 SELECT e.execution_id, e.job_id, e.job_name, e.scheduled_time, e.status, e.current_attempt,
                        e.shard_id, e.next_retry_time, a.execution_id, a.attempt_no, a.shard_id, a.executor_id,
-                       a.claimed_at, a.lease_until, a.max_run_until, a.finished_at, a.result, a.error_message,
+                       a.delivery_token, a.claimed_at, a.lease_until, a.max_run_until, a.finished_at, a.result, a.error_message,
                        o.message_id, o.execution_id, o.attempt_no
                 FROM job_execution e, job_attempt a, job_outbox o LIMIT 0
                 """).query().listOfRows();
@@ -61,10 +61,11 @@ public class ExecutionTransaction {
      * 只有成功将当前尝试从 WAITING 改为 RUNNING 的实例才登记租约并取出原始快照。
      *
      * @param message 队列收到的执行消息
+     * @param deliveryToken 本次投递的唯一凭证，数据库重查时沿用，队列重投时更新
      * @return 事务提交后可执行的快照，旧消息或重复投递返回空
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public Optional<JobExecution> Claim(ExecutionMessage message) {
+    public Optional<JobExecution> Claim(ExecutionMessage message, UUID deliveryToken) {
         boolean matches = jdbcClient.sql("""
                 SELECT EXISTS (SELECT 1 FROM job_outbox
                                WHERE message_id = ? AND execution_id = ? AND attempt_no = ?)
@@ -90,20 +91,35 @@ public class ExecutionTransaction {
                 throw new InvalidExecutionMessageException("job_outbox 对应的执行不存在");
             }
             if (!waiting.get()) {
+                // 只有本次投递提交后丢失响应，才允许取回原快照。普通重投使用新凭证。
+                boolean committed = jdbcClient.sql("""
+                        SELECT EXISTS (SELECT 1 FROM job_attempt
+                                       WHERE execution_id = ? AND attempt_no = ? AND executor_id = ?
+                                         AND delivery_token = ? AND finished_at IS NULL)
+                        """).params(message.executionId(), message.attemptNo(), executorId, deliveryToken.toString())
+                        .query(Boolean.class).single();
+                if (committed && IsActive(message)) {
+                    return Optional.of(ReadSnapshot(message.executionId()));
+                }
                 return Optional.empty();
             }
         }
         jdbcClient.sql("""
-                INSERT INTO job_attempt (execution_id, attempt_no, shard_id, executor_id,
+                INSERT INTO job_attempt (execution_id, attempt_no, shard_id, executor_id, delivery_token,
                                          claimed_at, lease_until, max_run_until)
-                SELECT execution_id, current_attempt, shard_id, ?, UTC_TIMESTAMP(6),
+                SELECT execution_id, current_attempt, shard_id, ?, ?, UTC_TIMESTAMP(6),
                        UTC_TIMESTAMP(6) + INTERVAL ? SECOND, UTC_TIMESTAMP(6) + INTERVAL ? SECOND
                 FROM job_execution WHERE execution_id = ?
-                """).params(executorId, Math.min(leaseSeconds, maxRunSeconds), maxRunSeconds,
+                """).params(executorId, deliveryToken.toString(), Math.min(leaseSeconds, maxRunSeconds), maxRunSeconds,
                         message.executionId()).update();
-        JobExecution jobExecution = jdbcClient.sql("""
+        return Optional.of(ReadSnapshot(message.executionId()));
+    }
+
+    /** 按执行编号读取调度时的快照，返回原任务和原计划时间。 */
+    private JobExecution ReadSnapshot(long executionId) {
+        return jdbcClient.sql("""
                 SELECT job_id, job_name, scheduled_time FROM job_execution WHERE execution_id = ?
-                """).param(message.executionId()).query(new RowMapper<JobExecution>() {
+                """).param(executionId).query(new RowMapper<JobExecution>() {
             /** 将结果集当前行的 UTC 计划时间还原为执行快照，行号由 JDBC 提供。 */
             @Override
             public JobExecution mapRow(ResultSet resultSet, int rowNumber) throws SQLException {
@@ -112,7 +128,13 @@ public class ExecutionTransaction {
                         scheduledTime.toInstant(ZoneOffset.UTC));
             }
         }).single();
-        return Optional.of(jobExecution);
+    }
+
+    /** 在领取事务回滚后核对消息，数据库已登记相同执行和尝试编号时返回 true。 */
+    public boolean AttemptExists(ExecutionMessage message) {
+        return jdbcClient.sql("""
+                SELECT EXISTS (SELECT 1 FROM job_attempt WHERE execution_id = ? AND attempt_no = ?)
+                """).params(message.executionId(), message.attemptNo()).query(Boolean.class).single();
     }
 
     /**
@@ -143,15 +165,18 @@ public class ExecutionTransaction {
      * @return 当前执行、尝试、实例和两个截止时间都有效时返回 true
      */
     public boolean IsActive(ExecutionMessage message) {
+        return RemainingLeaseMicros(message) > 0;
+    }
+
+    /** 按本轮消息核对执行权，返回数据库确认的剩余微秒数，失效时为 0。 */
+    public long RemainingLeaseMicros(ExecutionMessage message) {
         return jdbcClient.sql("""
-                SELECT EXISTS (
-                    SELECT 1 FROM job_execution e JOIN job_attempt a
-                      ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
-                    WHERE e.execution_id = ? AND e.status = 'RUNNING' AND a.attempt_no = ?
-                      AND a.executor_id = ? AND a.finished_at IS NULL
-                      AND a.lease_until > UTC_TIMESTAMP(6) AND a.max_run_until > UTC_TIMESTAMP(6)
-                )
-                """).params(message.executionId(), message.attemptNo(), executorId).query(Boolean.class).single();
+                SELECT GREATEST(0, TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), LEAST(a.lease_until, a.max_run_until)))
+                FROM job_execution e JOIN job_attempt a
+                  ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
+                WHERE e.execution_id = ? AND e.status = 'RUNNING' AND a.attempt_no = ?
+                  AND a.executor_id = ? AND a.finished_at IS NULL
+                """).params(message.executionId(), message.attemptNo(), executorId).query(Long.class).optional().orElse(0L);
     }
 
     /**
@@ -187,33 +212,35 @@ public class ExecutionTransaction {
         if (!LockCurrentAttempt(message)) {
             return false;
         }
-        String result = "SUCCESS";
+        String attemptResult = "SUCCESS";
+        String executionStatus = "SUCCESS";
+        Long retryDelayMicros = null;
         String error = null;
         if (failure != null) {
-            result = "FAILED";
+            attemptResult = "FAILED";
             error = failure.toString();
+            if (failure instanceof IllegalArgumentException || message.attemptNo() >= 3) {
+                executionStatus = "FAILED";
+            } else {
+                executionStatus = "RETRY_WAIT";
+                int jitterMillis = ThreadLocalRandom.current().nextInt(1, 501);
+                retryDelayMicros = retryBaseSeconds * 1_000_000L * message.attemptNo() + jitterMillis * 1000L;
+            }
         }
         int finished = jdbcClient.sql("""
                 UPDATE job_attempt SET finished_at = UTC_TIMESTAMP(6), result = ?, error_message = LEFT(?, 512)
                 WHERE execution_id = ? AND attempt_no = ?
                   AND lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)
-                """).params(result, error, message.executionId(), message.attemptNo()).update();
+                """).params(attemptResult, error, message.executionId(), message.attemptNo()).update();
         if (finished == 0) {
             return false;
-        }
-        String status = result;
-        Long retryDelayMicros = null;
-        if (failure != null && !(failure instanceof IllegalArgumentException) && message.attemptNo() < 3) {
-            status = "RETRY_WAIT";
-            int jitterMillis = ThreadLocalRandom.current().nextInt(1, 501);
-            retryDelayMicros = retryBaseSeconds * 1_000_000L * message.attemptNo() + jitterMillis * 1000L;
         }
         int updated = jdbcClient.sql("""
                 UPDATE job_execution e JOIN job_attempt a
                   ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
                 SET e.status = ?, e.next_retry_time = TIMESTAMPADD(MICROSECOND, ?, a.finished_at)
                 WHERE e.execution_id = ? AND e.status = 'RUNNING' AND e.current_attempt = ?
-                """).params(status, retryDelayMicros, message.executionId(), message.attemptNo()).update();
+                """).params(executionStatus, retryDelayMicros, message.executionId(), message.attemptNo()).update();
         if (updated != 1) {
             throw new IllegalStateException("执行状态写回失败，回滚本次尝试结果");
         }

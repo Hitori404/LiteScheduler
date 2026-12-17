@@ -25,6 +25,13 @@ public record ExecutionMessage(long messageId, long executionId, int attemptNo) 
         try {
             root = reader.readTree(body);
         } catch (JacksonException exception) {
+            String reason = exception.getOriginalMessage();
+            if (reason != null && reason.startsWith("Duplicate property")) {
+                throw new InvalidExecutionMessageException("JSON 存在重复字段");
+            }
+            if (reason != null && reason.startsWith("Trailing token")) {
+                throw new InvalidExecutionMessageException("JSON 存在尾随内容");
+            }
             throw new InvalidExecutionMessageException("JSON 格式无效，" + exception.getClass().getSimpleName());
         }
         if (root == null || !root.isObject()) {
@@ -35,8 +42,8 @@ public record ExecutionMessage(long messageId, long executionId, int attemptNo) 
         JsonNode attemptNo = root.path("attemptNo");
         if (root.size() != 3 || !IsPositiveId(messageId) || !IsPositiveId(executionId)
                 || !IsPositiveId(attemptNo) || !attemptNo.canConvertToInt()) {
-            throw new InvalidExecutionMessageException("消息必须只含三个有效正整数，messageId=" + messageId
-                    + "，executionId=" + executionId + "，attemptNo=" + attemptNo);
+            throw new InvalidExecutionMessageException("消息必须只含三个有效正整数，messageId=" + DescribeId(messageId)
+                    + "，executionId=" + DescribeId(executionId) + "，attemptNo=" + DescribeId(attemptNo));
         }
         return new ExecutionMessage(messageId.longValue(), executionId.longValue(), attemptNo.intValue());
     }
@@ -44,5 +51,13 @@ public record ExecutionMessage(long messageId, long executionId, int attemptNo) 
     /** 检查传入的编号节点，正整数且不超过 long 范围时返回 true。 */
     private static boolean IsPositiveId(JsonNode value) {
         return value.isIntegralNumber() && value.canConvertToLong() && value.longValue() > 0;
+    }
+
+    /** 根据编号节点返回可追查的整数或节点类型，避免把任意消息内容写入日志。 */
+    private static String DescribeId(JsonNode value) {
+        if (value.isIntegralNumber() && value.canConvertToLong()) {
+            return Long.toString(value.longValue());
+        }
+        return value.getNodeType().name();
     }
 }
