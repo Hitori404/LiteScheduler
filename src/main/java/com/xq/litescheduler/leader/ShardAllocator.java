@@ -63,12 +63,16 @@ public class ShardAllocator {
     private Map<String, Integer> Quotas(List<NodeCapacity> nodes) {
         int count = jdbcClient.sql("SELECT COUNT(*) FROM scheduler_shard").query(Integer.class).single();
         Map<String, Integer> targets = new LinkedHashMap<>();
+        // 存活但没有名额的节点仍须交出旧分片，缺少心跳的节点才从分配表中省略。
+        for (NodeCapacity node : nodes) {
+            targets.put(node.nodeId(), 0);
+        }
         // 每轮给未满的节点各增加一个名额，全部满载后保留剩余空闲分片。
         while (count > 0) {
             int before = count;
             // 编号较小的节点优先得到不能平分的余数。
             for (NodeCapacity node : nodes) {
-                int current = targets.getOrDefault(node.nodeId(), 0);
+                int current = targets.get(node.nodeId());
                 if (current < node.capacity() && count > 0) {
                     targets.put(node.nodeId(), current + 1);
                     count--;

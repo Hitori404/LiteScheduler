@@ -12,6 +12,11 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Transactional;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** 在独立 MySQL 事务内模拟两台调度器的租约到期和接管，每例回滚。 */
@@ -95,5 +100,48 @@ class ClusterTests {
                 SELECT e.shard_id FROM job_execution e JOIN job_outbox o ON o.execution_id = e.execution_id
                 WHERE e.job_id = ? AND o.attempt_no = 1 AND o.status = 'PENDING'
                 """).param(current.jobDefinition().jobId()).query(Integer.class).single()).isEqualTo(9);
+    }
+
+    /** 新增十六个排在前面的节点后，原节点仍有心跳但配额为零，必须交出全部分片。 */
+    @Test
+    void LiveNodeWithZeroQuotaStopsRenewing() {
+        leases.Heartbeat();
+        long term = leases.Elect(0);
+        allocator.Balance(term);
+        assertThat(leases.Owned()).hasSize(16);
+        // 用固定编号让新增节点的排序均早于本进程的随机 UUID。
+        for (int index = 0; index < 16; index++) {
+            jdbcClient.sql("""
+                    INSERT INTO scheduler_node (node_id, heartbeat_at, capacity) VALUES (?, UTC_TIMESTAMP(6), 1)
+                    """).param("00000000-0000-0000-0000-%012d".formatted(index)).update();
+        }
+        allocator.Balance(term);
+        assertThat(leases.Owned()).isEmpty();
+    }
+
+    /** 用独立数据源连接占住节点容量，续租和增加分片都应跳过，不能读取未提交的空位。 */
+    @Test
+    void CapacityChangesExcludeRenewalAndNewAssignments(@Autowired DataSource dataSource) throws SQLException {
+        long term = leases.Elect(0);
+        jdbcClient.sql("""
+                UPDATE scheduler_shard SET owner_id = ?, epoch = 1, lease_until = UTC_TIMESTAMP(6) + INTERVAL 1 MINUTE
+                WHERE shard_id = 0
+                """).param(leases.NodeId()).update();
+        ShardLease shard = leases.Owned().getFirst();
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement statement = connection.prepareStatement("""
+                    INSERT INTO scheduler_node (node_id, heartbeat_at, capacity) VALUES (?, UTC_TIMESTAMP(6), 1)
+                    """)) {
+                statement.setString(1, leases.NodeId());
+                statement.executeUpdate();
+                assertThat(leases.Renew(shard)).isFalse();
+                assertThat(leases.Assign(term, 1, leases.NodeId())).isFalse();
+            } finally {
+                connection.rollback();
+            }
+        }
+        leases.Heartbeat();
+        assertThat(leases.Renew(shard)).isTrue();
     }
 }

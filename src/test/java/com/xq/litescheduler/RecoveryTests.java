@@ -25,7 +25,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** 通过真实领取、恢复扫描和迟到结果核对一次执行的生命周期。 */
-@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false"})
+@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false",
+        "litescheduler.recovery.batch-size=1"})
 @EnabledIfSystemProperty(named = "cluster.test.mysql", matches = "true")
 @Transactional
 class RecoveryTests {
@@ -115,17 +116,19 @@ class RecoveryTests {
         return jdbcClient.sql("SELECT status FROM job_execution WHERE execution_id = 42").query(String.class).single();
     }
 
-    /** 长时间未领取和缺消息均需告警，但不会消耗业务尝试次数。 */
+    /** 从捕获的日志 output 确认不同页都能告警，排队不会消耗业务尝试次数。 */
     @Test
     @ExtendWith(OutputCaptureExtension.class)
     void ReportQueueProblemsWithoutRetrying(CapturedOutput output) {
         jdbcClient.sql("UPDATE job_outbox SET sent_at = UTC_TIMESTAMP() - INTERVAL 1 DAY WHERE message_id = 701")
                 .update();
+        jdbcClient.sql("""
+                INSERT INTO job_execution (execution_id, job_id, job_name, scheduled_time, status,
+                                           current_attempt, shard_id, created_at)
+                VALUES (43, 2, '缺消息', UTC_DATE(), 'WAITING', 1, 3, UTC_TIMESTAMP())
+                """).update();
         controller.CheckWaiting();
-        assertThat(output.getOut()).contains("长时间未领取，executionId=42");
-        jdbcClient.sql("DELETE FROM job_outbox WHERE message_id = 701").update();
-        controller.CheckWaiting();
-        assertThat(output.getOut()).contains("缺少待发消息，executionId=42");
+        assertThat(output.getOut()).contains("长时间未领取，executionId=42", "缺少待发消息，executionId=43");
         assertThat(Status()).isEqualTo("WAITING");
         assertThat(jdbcClient.sql("SELECT current_attempt FROM job_execution WHERE execution_id = 42")
                 .query(Integer.class).single()).isOne();
@@ -138,7 +141,7 @@ class RecoveryTests {
         assertThat(executor.Finish(message, new RuntimeException("临时故障"))).isTrue();
         jdbcClient.sql("UPDATE job_execution SET next_retry_time = UTC_TIMESTAMP(6) WHERE execution_id = 42").update();
         ShardLease stale = leases.Owned().get(3);
-        RecoveryCandidate candidate = new RecoveryCandidate(42, 1);
+        RecoveryCandidate candidate = new RecoveryCandidate(42, 1, executionApi.Get(42).execution().nextRetryTime());
         jdbcClient.sql("UPDATE scheduler_shard SET epoch = epoch + 1 WHERE shard_id = 3").update();
         assertThat(recovery.Retry(stale, candidate)).isFalse();
         assertThat(executionApi.Cancel(42).status()).isEqualTo("CANCELLED");
@@ -155,5 +158,22 @@ class RecoveryTests {
         assertThat(executionApi.Cancel(42).status()).isEqualTo("CANCELLED");
         assertThat(executor.Claim(message, UUID.randomUUID())).isEmpty();
         assertThat(executionApi.Get(42).attempts()).isEmpty();
+    }
+
+    /** 分页上限为一，同一秒到期的两条记录都要得到本轮检查。 */
+    @Test
+    void VisitEveryRetryPageWithTiedDeadlines() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET status = 'RETRY_WAIT', next_retry_time = UTC_DATE()
+                WHERE execution_id = 42
+                """).update();
+        jdbcClient.sql("""
+                INSERT INTO job_execution (execution_id, job_id, job_name, scheduled_time, status,
+                                           current_attempt, shard_id, created_at, next_retry_time)
+                VALUES (43, 2, '第二页', UTC_DATE(), 'RETRY_WAIT', 1, 3, UTC_TIMESTAMP(), UTC_DATE())
+                """).update();
+        controller.Recover();
+        assertThat(executionApi.Get(42).execution().currentAttempt()).isEqualTo(2);
+        assertThat(executionApi.Get(43).execution().currentAttempt()).isEqualTo(2);
     }
 }

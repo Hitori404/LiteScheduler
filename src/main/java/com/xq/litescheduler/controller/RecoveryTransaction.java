@@ -3,6 +3,7 @@ package com.xq.litescheduler.controller;
 import com.xq.litescheduler.executor.ExecutionTransaction;
 import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardLease;
+import com.xq.litescheduler.messaging.AttemptOutbox;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
@@ -15,15 +16,18 @@ public class RecoveryTransaction {
     private final JdbcClient jdbcClient;
     private final ClusterLeases leases;
     private final ExecutionTransaction executor;
+    private final AttemptOutbox outbox;
 
-    /** 使用集群租约保护执行记录，用执行器相同的失败规则结束超时尝试。 */
-    public RecoveryTransaction(JdbcClient jdbcClient, ClusterLeases leases, ExecutionTransaction executor) {
+    /** JDBC 更新执行，集群租约校验授权，执行事务记录超时结果，消息表接收新尝试。 */
+    public RecoveryTransaction(JdbcClient jdbcClient, ClusterLeases leases, ExecutionTransaction executor,
+                               AttemptOutbox outbox) {
+        this.outbox = outbox;
         this.jdbcClient = jdbcClient;
         this.leases = leases;
         this.executor = executor;
     }
 
-    /** 仅结束本分片仍在运行且已过期的当前尝试。被占用或已变化时返回 false。 */
+    /** 按分片授权 shard 和扫描快照 candidate 结束过期尝试。被占用或已变化时返回 false。 */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Timeout(ShardLease shard, RecoveryCandidate candidate) {
         if (!LockExecution(shard, candidate, "RUNNING")) {
@@ -37,7 +41,7 @@ public class RecoveryTransaction {
         return unfinished && executor.Timeout(candidate.executionId(), candidate.attemptNo());
     }
 
-    /** 到期后推进尝试号并插入新消息。取消、过早、过期快照均返回 false，插入失败整笔回滚。 */
+    /** 按分片授权 shard 和扫描快照 candidate 安排重试。取消、未到期或失去授权返回 false，插入失败回滚。 */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Retry(ShardLease shard, RecoveryCandidate candidate) {
         if (!LockExecution(shard, candidate, "RETRY_WAIT")) {
@@ -47,15 +51,13 @@ public class RecoveryTransaction {
                 UPDATE job_execution SET status = 'WAITING', current_attempt = current_attempt + 1,
                                          next_retry_time = NULL
                 WHERE execution_id = ? AND shard_id = ? AND status = 'RETRY_WAIT'
-                  AND current_attempt = ? AND current_attempt < 3 AND next_retry_time <= UTC_TIMESTAMP(6)
-                """).params(candidate.executionId(), shard.shardId(), candidate.attemptNo()).update();
+                  AND current_attempt = ? AND current_attempt < ? AND next_retry_time <= UTC_TIMESTAMP(6)
+                """).params(candidate.executionId(), shard.shardId(), candidate.attemptNo(),
+                        ExecutionTransaction.maxAttempts).update();
         if (updated == 0) {
             return false;
         }
-        jdbcClient.sql("""
-                INSERT INTO job_outbox (execution_id, attempt_no, status, created_at)
-                VALUES (?, ?, 'PENDING', UTC_TIMESTAMP(6))
-                """).params(candidate.executionId(), candidate.attemptNo() + 1).update();
+        outbox.Enqueue(candidate.executionId(), candidate.attemptNo() + 1);
         return true;
     }
 

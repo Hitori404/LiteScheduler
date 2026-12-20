@@ -5,7 +5,15 @@ ALTER TABLE scheduler_job
     DROP INDEX idx_scheduler_job_due,
     ADD INDEX idx_scheduler_job_due (shard_id, enabled, next_fire_time, job_id);
 
-ALTER TABLE job_execution ADD INDEX idx_job_execution_history (job_id, execution_id);
+-- 只有旧计划表的库可能已用新版建表脚本补出执行表，避免重复创建历史索引。
+SET @historyIndexSql = IF(
+    EXISTS (SELECT 1 FROM information_schema.statistics
+            WHERE table_schema = DATABASE() AND table_name = 'job_execution'
+              AND index_name = 'idx_job_execution_history'),
+    'SELECT 1', 'ALTER TABLE job_execution ADD INDEX idx_job_execution_history (job_id, execution_id)');
+PREPARE historyIndex FROM @historyIndexSql;
+EXECUTE historyIndex;
+DEALLOCATE PREPARE historyIndex;
 
 START TRANSACTION;
 UPDATE scheduler_job SET shard_id = MOD(CRC32(CAST(job_id AS CHAR)), 16);

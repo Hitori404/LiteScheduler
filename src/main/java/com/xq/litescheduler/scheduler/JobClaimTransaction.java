@@ -3,6 +3,7 @@ package com.xq.litescheduler.scheduler;
 import com.xq.litescheduler.executor.JobExecution;
 import com.xq.litescheduler.job.JobDefinition;
 import com.xq.litescheduler.leader.ClusterLeases;
+import com.xq.litescheduler.messaging.AttemptOutbox;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Component;
@@ -20,14 +21,17 @@ public class JobClaimTransaction {
 
     private final JdbcClient jdbcClient;
     private final ClusterLeases leases;
+    private final AttemptOutbox outbox;
 
     /**
      * 设置同一事务中使用的 JDBC 客户端。
      *
      * @param jdbcClient 写入计划、执行和消息的客户端
      * @param leases 本进程的分片授权
+     * @param outbox 初次尝试的消息写入器
      */
-    public JobClaimTransaction(JdbcClient jdbcClient, ClusterLeases leases) {
+    public JobClaimTransaction(JdbcClient jdbcClient, ClusterLeases leases, AttemptOutbox outbox) {
+        this.outbox = outbox;
         this.jdbcClient = jdbcClient;
         this.leases = leases;
     }
@@ -75,12 +79,7 @@ public class JobClaimTransaction {
         if (executionId == null) {
             throw new IllegalStateException("MySQL 未返回本次执行编号");
         }
-        jdbcClient.sql("""
-                INSERT INTO job_outbox (execution_id, attempt_no, status, created_at)
-                VALUES (?, 1, 'PENDING', UTC_TIMESTAMP(6))
-                """)
-                .param(executionId.longValue())
-                .update();
+        outbox.Enqueue(executionId.longValue(), 1);
         return Optional.of(new JobExecution(jobDefinition.jobId(), jobDefinition.jobName(),
                 scheduledJob.nextFireTime()));
     }

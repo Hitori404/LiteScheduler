@@ -20,6 +20,8 @@ import java.util.concurrent.ThreadLocalRandom;
 @Component
 public class ExecutionTransaction {
 
+    public static final int maxAttempts = 3;
+
     private final JdbcClient jdbcClient;
     private final String executorId = UUID.randomUUID().toString();
     private final int leaseSeconds;
@@ -216,7 +218,7 @@ public class ExecutionTransaction {
         return Complete(message.executionId(), message.attemptNo(), failure, false);
     }
 
-    /** 恢复事务已锁定分片、执行和尝试，按数据库时间确认超时后复用业务失败策略。 */
+    /** 输入已锁定的执行编号 executionId 和当前尝试号 attemptNo，超时结果落库才返回 true。 */
     @Transactional(propagation = Propagation.MANDATORY)
     public boolean Timeout(long executionId, int attemptNo) {
         return Complete(executionId, attemptNo, new IllegalStateException("执行租约超时"), true);
@@ -231,7 +233,7 @@ public class ExecutionTransaction {
         if (failure != null) {
             attemptResult = "FAILED";
             error = failure.toString();
-            if (failure instanceof IllegalArgumentException || attemptNo >= 3) {
+            if (failure instanceof IllegalArgumentException || attemptNo >= maxAttempts) {
                 executionStatus = "FAILED";
             } else {
                 executionStatus = "RETRY_WAIT";

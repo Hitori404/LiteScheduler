@@ -78,7 +78,7 @@ public class ClusterLeases {
     /** 按快照续签未交接的有效分片。正在处理其他事务的分片留到下次心跳。 */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Renew(ShardLease shard) {
-        if (!nodeId.equals(shard.ownerId()) || !LockExclusive(shard.shardId())) {
+        if (!nodeId.equals(shard.ownerId()) || !LockExclusive(shard.shardId()) || !LockCapacity(nodeId)) {
             return false;
         }
         return jdbcClient.sql("""
@@ -146,10 +146,16 @@ public class ClusterLeases {
                 """).params(shard.shardId(), shard.ownerId(), shard.epoch()).update() == 1;
     }
 
+    /** 在分片锁之后锁定目标节点，避免并发续租未提交时低估其已占用的容量。 */
+    private boolean LockCapacity(String ownerId) {
+        return jdbcClient.sql("SELECT node_id FROM scheduler_node WHERE node_id = ? FOR UPDATE SKIP LOCKED")
+                .param(ownerId).query(String.class).optional().isPresent();
+    }
+
     /** 当前任期将空闲或过期分片授权给仍有容量的存活节点，每次授权递增分片任期。 */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Assign(long term, int shardId, String ownerId) {
-        if (!LockAssignment(term, shardId)) {
+        if (!LockAssignment(term, shardId) || !LockCapacity(ownerId)) {
             return false;
         }
         int assigned = jdbcClient.sql("""
