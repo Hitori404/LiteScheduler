@@ -6,6 +6,13 @@ import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
 
+shapes = ("uniform", "burst")
+
+
+def RoundName(iteration, shape, nodes):
+    """根据轮次、到期模式和实例数生成采集与报告共用的目录名。"""
+    return f"{iteration}-{shape}-{nodes}"
+
 
 def Read(path):
     """按指定路径读取 UTF-8 JSON。"""
@@ -20,6 +27,7 @@ def WindowCounts(rows):
     for stage in ("observed", "sent", "start", "finish"):
         seen = set()
         seconds = Counter()
+        # 同一编号首次出现时计入该阶段的一秒窗口。
         for row in rows:
             key = row["message"] if stage == "sent" else row["id"]
             if key not in seen and row[stage] is not None:
@@ -49,14 +57,19 @@ def WriteReport(inputs, destination):
     # 每个输入目录都需显式列出分发间隔和轮数，不因目录缺失而漏算失败轮次。
     for directory in inputs:
         env = Read(directory / "environment.json")
+        # 拒绝混入其他镜像或负载规模的结果。
         for key in ("count", "rounds", "seconds", "image", "docker", "java", "samplingDelayMs"):
             if env[key] != first[key]:
                 raise ValueError(f"环境不同，不能合并 {key}")
+        # 按声明的分发间隔逐档收集。
         for delay in env["intervals"]:
+            # 预热目录不参与正式统计。
             for iteration in range(1, env["rounds"] + 1):
-                for shape in ("uniform", "burst"):
+                # 每一轮都要覆盖均匀到期和同秒突发。
+                for shape in shapes:
+                    # 确认同一负载具有单、双实例两份结果。
                     for nodes in (1, 2):
-                        name = f"{iteration}-{shape}-{nodes}"
+                        name = RoundName(iteration, shape, nodes)
                         folder = directory / str(delay) / name
                         summary = Read(folder / "summary.json")
                         if not summary["ok"] or summary["completed"] != first["count"]:

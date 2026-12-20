@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessagePostProcessor;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -19,9 +20,12 @@ public class BenchmarkEvents implements MessagePostProcessor {
     private static final Logger logger = LoggerFactory.getLogger(BenchmarkEvents.class);
     private final JdbcClient jdbcClient;
     private final ObjectReader reader;
+    private final boolean verifyAck;
 
-    /** 用数据库记录时间，在发送模板上注册观察器，使用应用的 JSON 编解码器读取消息编号。 */
-    public BenchmarkEvents(JdbcClient jdbcClient, RabbitTemplate rabbitTemplate, ObjectMapper objectMapper) {
+    /** JDBC 提供时间，模板注册观察器，JSON 编解码器读取消息编号。verifyAck 只用于故障演练。 */
+    public BenchmarkEvents(JdbcClient jdbcClient, RabbitTemplate rabbitTemplate, ObjectMapper objectMapper,
+                           @Value("${litescheduler.benchmark.verify-ack:false}") boolean verifyAck) {
+        this.verifyAck = verifyAck;
         this.jdbcClient = jdbcClient;
         this.reader = objectMapper.reader();
         jdbcClient.sql("SELECT observed_at FROM benchmark_event LIMIT 0").query().listOfRows();
@@ -38,6 +42,30 @@ public class BenchmarkEvents implements MessagePostProcessor {
     /** 在日志业务入口记录当前尝试的编号和数据库时间。 */
     public void Start(ExecutionMessage message) {
         Record("START", message);
+    }
+
+    /** 故障演练持有命名锁时，将指定消息暂留在结果提交后、确认消费前，最长等待 30 秒。 */
+    public void BeforeAck(ExecutionMessage message) throws InterruptedException {
+        if (!verifyAck || !HoldRequested()) {
+            return;
+        }
+        Record("ACK_WAIT", message);
+        // 给演练进程时间终止容器，演练提前结束时也能自动解除等待。
+        for (int check = 0; check < 300 && HoldRequested(); check++) {
+            Thread.sleep(100);
+        }
+    }
+
+    /** 只有独立观察连接主动持有演练锁时才延迟确认。 */
+    private boolean HoldRequested() {
+        return jdbcClient.sql("SELECT IS_USED_LOCK('lite_hold_ack') IS NOT NULL").query(Boolean.class).single();
+    }
+
+    /** 在手动确认返回后记录消息编号，redelivered 用于区分真实重投和分发器再次发布。 */
+    public void AfterAck(ExecutionMessage message, boolean redelivered) {
+        if (verifyAck) {
+            Record(redelivered ? "REDELIVERED_ACK" : "ACK", message);
+        }
     }
 
     /** 按事件类型和消息编号追加事件。采集异常由报告检测，避免触发额外的业务重试。 */

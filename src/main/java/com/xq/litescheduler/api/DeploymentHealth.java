@@ -26,7 +26,7 @@ public class DeploymentHealth {
     private final SimpleMessageListenerContainer consumer;
     private final int leaseSeconds;
 
-    /** 从数据库核对租约和本节点心跳，用队列管理器及消费容器检查实际连接。 */
+    /** 从数据库核对租约和节点心跳，leaseSeconds 限制心跳有效秒数，队列管理器及消费容器检查连接。 */
     public DeploymentHealth(JdbcClient jdbcClient, ClusterLeases leases, AmqpAdmin admin, Queue queue,
                             SimpleMessageListenerContainer consumer,
                             @Value("${litescheduler.cluster.lease-seconds:12}") int leaseSeconds) {

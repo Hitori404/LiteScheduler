@@ -4,13 +4,32 @@ import argparse
 import json
 import math
 import re
+import shutil
+import subprocess
 import time
 import uuid
 from collections import Counter
 from pathlib import Path
 
 from cluster import Cluster, Command, root
-from report import WriteReport
+from report import RoundName, WriteReport, shapes
+
+# 在独立库反查缺少上游记录的输出，以免从计划出发的连接漏掉异常行。
+orphanSql = """
+    SELECT CONCAT('execution:',e.execution_id) FROM job_execution e
+    LEFT JOIN scheduler_job j ON j.job_id=e.job_id WHERE j.job_id IS NULL
+    UNION ALL
+    SELECT CONCAT('message:',o.message_id) FROM job_outbox o
+    LEFT JOIN job_execution e ON e.execution_id=o.execution_id WHERE e.execution_id IS NULL
+    UNION ALL
+    SELECT CONCAT('attempt:',a.execution_id,':',a.attempt_no) FROM job_attempt a
+    LEFT JOIN job_outbox o ON o.execution_id=a.execution_id AND o.attempt_no=a.attempt_no
+    WHERE o.message_id IS NULL
+    UNION ALL
+    SELECT CONCAT('event:',b.event_id) FROM benchmark_event b
+    LEFT JOIN job_outbox o ON b.message_id=o.message_id AND b.execution_id=o.execution_id
+        AND b.attempt_no=o.attempt_no WHERE o.message_id IS NULL
+"""
 
 
 def Percentile(values, percentile):
@@ -30,7 +49,7 @@ def Analyze(expected, rows):
     observed = {}
     confirmations = {}
     messages = set()
-    publishes = 0
+    republished = 0
     retries = 0
     timeouts = 0
     success = set()
@@ -53,7 +72,7 @@ def Analyze(expected, rows):
             issues["missingMessages"].append(execution)
             continue
         messages.add(row["message"])
-        publishes += row["publishes"]
+        republished += max(0, row["publishes"] - 1)
         if row["sent"] is not None:
             confirmations[row["message"]] = row["sent"] - row["created"]
         if row["attempt"] == 1:
@@ -89,7 +108,7 @@ def Analyze(expected, rows):
     result = dict(issues)
     result.update(expected=len(jobs), scheduled=len(executions), confirmed=len(confirmations),
                   started=len(starts), completed=len(success), retries=retries, timeouts=timeouts,
-                  republished=publishes - len(messages), unconfirmed=len(messages) - len(confirmations),
+                  republished=republished, unconfirmed=len(messages) - len(confirmations),
                   scheduleP50=Percentile(list(observed.values()), 50),
                   scheduleP95=Percentile(list(observed.values()), 95),
                   scheduleP99=Percentile(list(observed.values()), 99),
@@ -101,6 +120,16 @@ def Analyze(expected, rows):
                   completedPerSecond=round(len(success) * 1000 / duration, 2) if duration else None)
     result["ok"] = not any(issues.values()) and len(observed) == len(expected) and not retries
     return result
+
+
+def CheckWindow(report, lastSample, orphans):
+    """以截止前的末次采样和独立反查结果补充报告，禁止事后完成覆盖超时。"""
+    report["pendingAtDeadline"] = max(0, report["expected"] - lastSample["done"])
+    report["unconfirmedAtDeadline"] = max(0, report["expected"] - lastSample["sent"])
+    report["orphans"] = orphans
+    report["ok"] = (report["ok"] and lastSample["sent"] == lastSample["done"] == report["expected"]
+                    and not orphans)
+
 
 def Save(path, value):
     """用 UTF-8 保存原始数据、独立清单或核对报告。"""
@@ -162,7 +191,10 @@ def Observe(cluster, expected, timeout):
     while time.monotonic() < deadline:
         before = time.monotonic()
         rows = cluster.Query(sql)
-        cost = round(1000 * (time.monotonic() - before), 3)
+        after = time.monotonic()
+        if after > deadline:
+            break
+        cost = round(1000 * (after - before), 3)
         completed = 0
         sent = 0
         waiting = Counter()
@@ -226,9 +258,12 @@ def RunRound(cluster, folder, count, seconds, timeout):
     expected = Prepare(cluster, count, seconds, folder)
     samples, observed = Observe(cluster, expected, timeout)
     Save(folder / "samples.json", samples)
+    if not samples:
+        raise TimeoutError(f"观察期限内没有返回采样结果 {folder}")
     rows = Results(cluster, expected, observed)
     Save(folder / "rows.json", rows)
     report = Analyze(expected, rows)
+    CheckWindow(report, samples[-1], cluster.Query(orphanSql))
     report["oldestUnconfirmedMs"] = max(
         (samples[-1]["at"] - row["created"] for row in rows if row["created"] and row["sent"] is None),
         default=None)
@@ -242,6 +277,7 @@ def RunRound(cluster, folder, count, seconds, timeout):
         raise RuntimeError(f"对账失败，查看 {folder}/summary.json")
     return report
 
+
 def Measure(args, delay, output):
     """为一个分发间隔建两个独立集群。轮流测量，单个时刻只给一组加压。"""
     phase = output / str(delay)
@@ -253,15 +289,26 @@ def Measure(args, delay, output):
             RunRound(cluster, phase / f"warmup-{cluster.nodes}", args.count, 1, args.timeout)
         # 每一轮颠倒实例数的测量顺序，分别施加均匀到期和同秒突发。
         for iteration in range(1, args.rounds + 1):
-            for shape, seconds in [("uniform", args.seconds), ("burst", 1)]:
+            # 同一批任务分别按给定时长分布或集中在一秒到期。
+            for shape in shapes:
+                seconds = args.seconds if shape == "uniform" else 1
+                # 同一个时刻只给一个集群加压。
                 for cluster in clusters:
-                    folder = phase / f"{iteration}-{shape}-{cluster.nodes}"
+                    folder = phase / RoundName(iteration, shape, cluster.nodes)
                     RunRound(cluster, folder, args.count, seconds, args.timeout)
             clusters.reverse()
     finally:
         # 只回收本次随机命名的压测项目，保留宿主机原始数据和演示环境。
         for cluster in clusters:
             cluster.Close()
+
+
+def SourceRevision(folder):
+    """仅在项目目录包含 Git 元数据时读取版本。解压版仍可按镜像编号核对。"""
+    if not (folder / ".git").exists() or not shutil.which("git"):
+        return None
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
 def Main():
@@ -283,7 +330,7 @@ def Main():
         Command(["docker", "compose", "build", "app-a"])
     environment = {"count": args.count, "seconds": args.seconds, "rounds": args.rounds,
                    "intervals": args.intervals, "samplingDelayMs": 100,
-                   "git": Command(["git", "rev-parse", "HEAD"]),
+                   "git": SourceRevision(root),
                    "image": Command(["docker", "image", "inspect", "litescheduler:local", "--format", "{{.Id}}"]),
                    "docker": Command(["docker", "info", "--format", "{{.ServerVersion}} {{.NCPU}} {{.MemTotal}}"]),
                    "java": Command(["docker", "run", "--rm", "--entrypoint", "java", "litescheduler:local",

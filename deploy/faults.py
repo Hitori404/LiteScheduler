@@ -85,12 +85,16 @@ def BrokerOutage(cluster):
     started = time.monotonic()
     WaitFor(cluster, "SELECT COUNT(*) FROM job_outbox WHERE status<>'SENT'", 0)
     WaitFor(cluster, f"SELECT status FROM job_execution WHERE execution_id={execution}", "SUCCESS")
+    ackCount = f"""SELECT COUNT(*) FROM benchmark_event WHERE message_id={message}
+                   AND event_type IN ('ACK','REDELIVERED_ACK')"""
+    WaitFor(cluster, ackCount, 1)
     drain = time.monotonic() - started
     WaitFor(cluster, f"""SELECT COUNT(*) FROM job_outbox WHERE message_id={message} AND execution_id={execution}
                          AND attempt_no={attempt} AND status='SENT'""", 1)
     # 模拟确认写回丢失后的原消息重发，两个消费者都必须按已提交状态去重。
     cluster.Query(f"UPDATE job_outbox SET status='PENDING',sent_at=NULL WHERE message_id={message}")
     WaitFor(cluster, f"SELECT status FROM job_outbox WHERE message_id={message}", "SENT")
+    WaitFor(cluster, ackCount, 2)
     WaitFor(cluster, f"SELECT COUNT(*) FROM job_execution WHERE job_id IN ({pause},{changed},{future})", 0)
     WaitFor(cluster, f"SELECT status FROM job_execution WHERE execution_id={cancelId}", "CANCELLED")
     WaitFor(cluster, f"SELECT COUNT(*) FROM job_attempt WHERE execution_id={cancelId}", 0)
@@ -99,7 +103,7 @@ def BrokerOutage(cluster):
     if publishes < 2:
         raise RuntimeError("未观察到原编号重发")
     return {"messageId": int(message), "executionId": int(execution), "attempt": int(attempt),
-            "publishCalls": publishes, "starts": 1, "cancelled": int(cancelId), "drainSeconds": round(drain, 3)}
+            "publishCalls": publishes, "acks": 2, "starts": 1, "cancelled": int(cancelId), "drainSeconds": round(drain, 3)}
 
 
 def WorkerLoss(cluster):
@@ -127,6 +131,28 @@ def WorkerLoss(cluster):
     return {"executionId": int(execution), "recoverySeconds": recovery, "attempts": results}
 
 
+def AckLoss(cluster):
+    """持有演练专用命名锁，在提交成功、手动确认之前中止消费者，核对真实重投。"""
+    job = Plan(cluster, "ack-loss")
+    cluster.Query("SELECT GET_LOCK('lite_hold_ack',1)")
+    try:
+        cluster.Query(f"UPDATE scheduler_job SET next_fire_time=UTC_TIMESTAMP() WHERE job_id={job}")
+        WaitFor(cluster, f"SELECT COUNT(*) FROM job_execution WHERE job_id={job} AND status='SUCCESS'", 1)
+        execution = cluster.Query(f"SELECT execution_id FROM job_execution WHERE job_id={job}")[0]
+        WaitFor(cluster, f"""SELECT COUNT(*) FROM benchmark_event WHERE execution_id={execution}
+                         AND event_type='ACK_WAIT'""", 1, 8)
+        WaitFor(cluster, f"SELECT status FROM job_outbox WHERE execution_id={execution}", "SENT", 8)
+        cluster.Compose("kill", "-s", "SIGKILL", "app-a", "app-b")
+    finally:
+        cluster.Query("SELECT RELEASE_LOCK('lite_hold_ack')")
+    cluster.Compose("start", "app-a", "app-b")
+    WaitFor(cluster, f"""SELECT COUNT(*) FROM benchmark_event WHERE execution_id={execution}
+                     AND event_type='REDELIVERED_ACK'""", 1)
+    WaitFor(cluster, f"SELECT COUNT(*) FROM benchmark_event WHERE execution_id={execution} AND event_type='START'", 1)
+    WaitFor(cluster, f"SELECT COUNT(*) FROM job_attempt WHERE execution_id={execution}", 1)
+    return {"executionId": int(execution), "redeliveredAndAcked": True, "starts": 1}
+
+
 def Restart(cluster):
     """整组重启并重新执行初始化，确认历史记录和授权任期未被清空。"""
     sql = """SELECT COUNT(*),COALESCE(MAX(execution_id),0),SUM(status='SUCCESS') FROM job_execution"""
@@ -140,6 +166,13 @@ def Restart(cluster):
     return {"historyPreserved": True, "executions": int(before[0].split("\t")[0])}
 
 
+def SaveStep(output, report, name, result):
+    """将本项名称和实测结果追加到指定报告，后续步骤失败也能保留诊断数据。"""
+    report[name] = result
+    print(name, result, flush=True)
+    output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
 def Main():
     """创建独立故障演练集群，逐项保存实测记录，退出时删除本次临时项目。"""
     parser = argparse.ArgumentParser()
@@ -148,14 +181,15 @@ def Main():
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     cluster = Cluster(2, 1000, args.port)
+    cluster.env["LITE_VERIFY_ACK"] = "true"
     report = {}
     try:
         cluster.Start()
-        # 每完成一项就写入报告，后续失败仍能保留已有诊断数据。
-        for test in [Takeover, BrokerOutage, WorkerLoss, Restart]:
-            report[test.__name__] = test(cluster)
-            print(test.__name__, report[test.__name__], flush=True)
-            args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        SaveStep(args.output, report, "Takeover", Takeover(cluster))
+        SaveStep(args.output, report, "BrokerOutage", BrokerOutage(cluster))
+        SaveStep(args.output, report, "WorkerLoss", WorkerLoss(cluster))
+        SaveStep(args.output, report, "AckLoss", AckLoss(cluster))
+        SaveStep(args.output, report, "Restart", Restart(cluster))
     finally:
         cluster.Close()
 

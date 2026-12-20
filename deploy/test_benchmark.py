@@ -1,11 +1,18 @@
 """用有明确结果的清单测试对账和延迟计算。"""
 
 import unittest
-from benchmark import Analyze
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from benchmark import Analyze, CheckWindow, SourceRevision
 
 
 class BenchmarkTests(unittest.TestCase):
     """检查单次压测的公开报告。"""
+
+    def test_ArchiveDoesNotUseEnclosingRepositoryRevision(self):
+        """解压部署包没有 Git 元数据时，不应误记外层仓库的版本或中止测量。"""
+        with TemporaryDirectory() as folder:
+            self.assertIsNone(SourceRevision(Path(folder)))
 
     def test_CompareManifestInBothDirections(self):
         """一个正常执行、一个漏跑、一条多余记录，不能只用行数或成功样本计算正确率。"""
@@ -41,3 +48,27 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIsNone(result["drainMs"])
         self.assertEqual(result["unfinished"], [1])
         self.assertFalse(result["ok"])
+
+    def test_OneUnpublishedMessageDoesNotOffsetAnotherResend(self):
+        """首条发两次，第二条未发，仍应计一次重发和一次未确认。"""
+        row = {"job": 1, "due": 10, "id": 5, "message": 9, "attempt": 1, "version": 1, "result": None,
+               "publishes": 2, "starts": 0, "prints": 0, "status": "WAITING", "observed": 20,
+               "start": None, "finish": None, "sent": 50, "created": 12}
+        other = dict(row, job=2, id=6, message=10, publishes=0, sent=None)
+        report = Analyze({1: 10, 2: 10}, [row, other])
+        self.assertEqual(report["republished"], 1)
+        self.assertEqual(report["unconfirmed"], 1)
+
+    def test_CompletionAfterWindowIsStillPending(self):
+        """最后一次采样未完成，即使稍后的数据库明细显示成功也不能宣告通过。"""
+        report = {"expected": 2, "ok": True}
+        CheckWindow(report, {"sent": 2, "done": 1}, [])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["pendingAtDeadline"], 1)
+
+    def test_OrphanMessagesFailEvenWhenTheCountsAgree(self):
+        """孤立消息不出现在计划连接的结果中，独立反查仍需使压测失败。"""
+        report = {"expected": 1, "ok": True}
+        CheckWindow(report, {"sent": 1, "done": 1}, ["message:82"])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["orphans"], ["message:82"])

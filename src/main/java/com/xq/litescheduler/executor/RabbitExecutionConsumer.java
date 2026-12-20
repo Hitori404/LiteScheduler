@@ -91,7 +91,13 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
         try {
             message = ExecutionMessage.Parse(reader, delivery.getBody());
             Execute(message, channel);
+            if (benchmarkEvents != null) {
+                benchmarkEvents.BeforeAck(message);
+            }
             channel.basicAck(tag, false);
+            if (benchmarkEvents != null) {
+                benchmarkEvents.AfterAck(message, Boolean.TRUE.equals(delivery.getMessageProperties().isRedelivered()));
+            }
         } catch (InvalidExecutionMessageException exception) {
             logger.error("拒收执行消息，deliveryTag={}，bodyId={}，消息={}，原因={}",
                     tag, UUID.nameUUIDFromBytes(delivery.getBody()), message, exception.getMessage());

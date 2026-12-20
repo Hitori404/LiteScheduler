@@ -7,6 +7,8 @@ import unittest
 import uuid
 from pathlib import Path
 
+from benchmark import orphanSql
+
 root = Path(__file__).resolve().parents[1]
 
 
@@ -45,6 +47,13 @@ class DeploymentTests(unittest.TestCase):
             subprocess.run(init, cwd=root, check=True)
             term = subprocess.check_output(mysql, input=b"SELECT term FROM leader_lease;", cwd=root)
             self.assertEqual(term.strip(), b"43")
+            probe = (root / "deploy" / "measure.sql").read_text(encoding="utf-8")
+            probe += """\nINSERT INTO job_outbox(message_id,execution_id,attempt_no,status,created_at)
+                       VALUES(82,901,1,'PENDING',UTC_TIMESTAMP());\n"""
+            orphans = subprocess.check_output(mysql, input=(probe + orphanSql).encode(), cwd=root)
+            self.assertEqual(orphans.strip(), b"message:82")
+            subprocess.run(mysql, input=b"DROP TABLE benchmark_event;", cwd=root, check=True)
+            subprocess.run(init, cwd=root, check=True)
             subprocess.run(mysql, input=b"DROP INDEX idx_scheduler_job_due ON scheduler_job;", cwd=root, check=True)
             rejected = subprocess.run(init, cwd=root, capture_output=True)
             self.assertNotEqual(rejected.returncode, 0)

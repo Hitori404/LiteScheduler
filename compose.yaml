@@ -17,6 +17,7 @@ x-app: &app
     LITESCHEDULER_DISPATCH_QUEUE: lite-scheduler.execution
     LITESCHEDULER_DEPLOYMENT_ENABLED: "true"
     LITESCHEDULER_BENCHMARK_ENABLED: "${LITE_MEASURE:-false}"
+    LITESCHEDULER_BENCHMARK_VERIFYACK: "${LITE_VERIFY_ACK:-false}"
     JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=60 -Duser.timezone=UTC"
   command:
     - --litescheduler.dispatch.fixed-delay-ms=${LITE_DISPATCH_MS:-100}
