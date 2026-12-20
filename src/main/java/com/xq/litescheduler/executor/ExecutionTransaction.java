@@ -5,6 +5,7 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.ResultSet;
@@ -212,6 +213,17 @@ public class ExecutionTransaction {
         if (!LockCurrentAttempt(message)) {
             return false;
         }
+        return Complete(message.executionId(), message.attemptNo(), failure, false);
+    }
+
+    /** 恢复事务已锁定分片、执行和尝试，按数据库时间确认超时后复用业务失败策略。 */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean Timeout(long executionId, int attemptNo) {
+        return Complete(executionId, attemptNo, new IllegalStateException("执行租约超时"), true);
+    }
+
+    /** 按执行编号、尝试号、失败原因和超时标记结束已锁定的尝试，返回是否成功写回。 */
+    private boolean Complete(long executionId, int attemptNo, Throwable failure, boolean timedOut) {
         String attemptResult = "SUCCESS";
         String executionStatus = "SUCCESS";
         Long retryDelayMicros = null;
@@ -219,19 +231,22 @@ public class ExecutionTransaction {
         if (failure != null) {
             attemptResult = "FAILED";
             error = failure.toString();
-            if (failure instanceof IllegalArgumentException || message.attemptNo() >= 3) {
+            if (failure instanceof IllegalArgumentException || attemptNo >= 3) {
                 executionStatus = "FAILED";
             } else {
                 executionStatus = "RETRY_WAIT";
                 int jitterMillis = ThreadLocalRandom.current().nextInt(1, 501);
-                retryDelayMicros = retryBaseSeconds * 1_000_000L * message.attemptNo() + jitterMillis * 1000L;
+                retryDelayMicros = retryBaseSeconds * 1_000_000L * attemptNo + jitterMillis * 1000L;
             }
+        }
+        String leaseCondition = "lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)";
+        if (timedOut) {
+            leaseCondition = "lease_until <= UTC_TIMESTAMP(6)";
         }
         int finished = jdbcClient.sql("""
                 UPDATE job_attempt SET finished_at = UTC_TIMESTAMP(6), result = ?, error_message = LEFT(?, 512)
-                WHERE execution_id = ? AND attempt_no = ?
-                  AND lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)
-                """).params(attemptResult, error, message.executionId(), message.attemptNo()).update();
+                WHERE execution_id = ? AND attempt_no = ? AND finished_at IS NULL AND
+                """ + leaseCondition).params(attemptResult, error, executionId, attemptNo).update();
         if (finished == 0) {
             return false;
         }
@@ -240,7 +255,7 @@ public class ExecutionTransaction {
                   ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
                 SET e.status = ?, e.next_retry_time = TIMESTAMPADD(MICROSECOND, ?, a.finished_at)
                 WHERE e.execution_id = ? AND e.status = 'RUNNING' AND e.current_attempt = ?
-                """).params(executionStatus, retryDelayMicros, message.executionId(), message.attemptNo()).update();
+                """).params(executionStatus, retryDelayMicros, executionId, attemptNo).update();
         if (updated != 1) {
             throw new IllegalStateException("执行状态写回失败，回滚本次尝试结果");
         }

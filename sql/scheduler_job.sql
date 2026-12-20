@@ -1,4 +1,34 @@
--- 旧库先按需执行 upgrade_scheduler_job.sql、upgrade_job_outbox.sql、upgrade_job_execution.sql，再用本脚本补齐表。
+-- 旧库按启动文档升级。已有四张业务表且计划未分片时，先执行 upgrade_scheduler_shards.sql。
+CREATE TABLE IF NOT EXISTS scheduler_node (
+    node_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    heartbeat_at DATETIME(6) NOT NULL COMMENT '最后一次心跳，UTC',
+    capacity INT NOT NULL COMMENT '最多同时持有的分片数',
+    INDEX idx_scheduler_node_heartbeat (heartbeat_at)
+) ENGINE = InnoDB;
+
+CREATE TABLE IF NOT EXISTS leader_lease (
+    lease_id TINYINT NOT NULL PRIMARY KEY,
+    owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    term BIGINT NOT NULL DEFAULT 0,
+    lease_until DATETIME(6) NOT NULL
+) ENGINE = InnoDB;
+
+CREATE TABLE IF NOT EXISTS scheduler_shard (
+    shard_id INT NOT NULL PRIMARY KEY,
+    owner_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    epoch BIGINT NOT NULL DEFAULT 0,
+    lease_until DATETIME(6) NOT NULL DEFAULT '1970-01-01 00:00:00',
+    handing_over BOOLEAN NOT NULL DEFAULT FALSE COMMENT '交接中禁止续租和接新工作',
+    INDEX idx_scheduler_shard_owner (owner_id, handing_over, lease_until)
+) ENGINE = InnoDB;
+
+-- 重复执行建表脚本不改变已有任期、租约或分片归属。
+INSERT INTO leader_lease (lease_id, lease_until) VALUES (1, '1970-01-01 00:00:00')
+ON DUPLICATE KEY UPDATE lease_id = lease_id;
+INSERT INTO scheduler_shard (shard_id)
+VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15)
+ON DUPLICATE KEY UPDATE shard_id = shard_id;
+
 CREATE TABLE IF NOT EXISTS scheduler_job (
     job_id BIGINT NOT NULL AUTO_INCREMENT COMMENT '任务编号',
     job_name VARCHAR(128) NOT NULL COMMENT '任务名称',
@@ -6,8 +36,9 @@ CREATE TABLE IF NOT EXISTS scheduler_job (
     next_fire_time DATETIME(0) NOT NULL COMMENT '下次计划时间，按 UTC 存储，精确到秒',
     enabled BOOLEAN NOT NULL DEFAULT TRUE COMMENT '是否允许调度',
     version BIGINT NOT NULL DEFAULT 0 COMMENT '抢占时校验的版本号，由更新语句显式递增',
+    shard_id INT NOT NULL COMMENT '按任务编号的十进制文本计算 CRC32 后模 16',
     PRIMARY KEY (job_id),
-    INDEX idx_scheduler_job_due (enabled, next_fire_time, job_id)
+    INDEX idx_scheduler_job_due (shard_id, enabled, next_fire_time, job_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '任务定义和下一次调度计划';
 
 CREATE TABLE IF NOT EXISTS job_execution (
@@ -22,6 +53,7 @@ CREATE TABLE IF NOT EXISTS job_execution (
     created_at DATETIME(6) NOT NULL COMMENT '写入执行记录的时间，UTC',
     PRIMARY KEY (execution_id),
     UNIQUE KEY uk_job_execution_time (job_id, scheduled_time),
+    INDEX idx_job_execution_history (job_id, execution_id),
     INDEX idx_job_execution_retry (shard_id, status, next_retry_time, execution_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '每次计划触发对应的执行记录';
 
