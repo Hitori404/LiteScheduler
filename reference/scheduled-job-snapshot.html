@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>计划快照 · Java 变量速查</title>
+  <link rel="stylesheet" href="../assets/reading.css">
+</head>
+<body>
+<nav aria-label="课程导航">
+  <span><strong>LiteScheduler</strong>　源码速查 / 01</span>
+  <a href="../lessons/0001-scheduled-job-snapshot.html">回到互动课 ↗</a>
+</nav>
+<main>
+  <h1>计划快照的读写路径</h1>
+  <p>在<a href="../docs/功能总结/任务调度.md">任务调度流程图</a>里，“还有未处理的快照吗”就是问当前页的 <code>for</code> 循环还有没有下一个 <code>ScheduledJob</code>。</p>
+  <h2>一行数据变成一个对象</h2>
+  <pre><code>ScheduledJob
+├─ jobDefinition    任务编号 42、任务名称、Cron
+├─ nextFireTime     原计划时间 <span class="old">10:00</span>
+└─ version          读取时的版本 7</code></pre>
+  <p class="note">示例按上海时间显示。<a href="../src/main/java/com/xq/litescheduler/scheduler/ScheduledJob.java#L14">ScheduledJob</a> 和 <a href="../src/main/java/com/xq/litescheduler/job/JobDefinition.java#L10">JobDefinition</a> 都用 Java 的 <a href="https://docs.oracle.com/en/java/javase/21/language/records.html">record</a> 定义。调用 <code>version()</code> 读取这个对象保存的值，不会再查数据库。</p>
+  <h2>在 IDE 里按这个顺序跳转</h2>
+  <table>
+    <thead><tr><th>看哪里</th><th>看哪个变量</th><th>在做什么</th></tr></thead>
+    <tbody>
+      <tr><td><a href="../src/main/java/com/xq/litescheduler/scheduler/MySqlJobScheduler.java#L155">mapRow · 155–161</a></td><td><code>new ScheduledJob(...)</code></td><td>把当前行的值存进快照</td></tr>
+      <tr><td><a href="../src/main/java/com/xq/litescheduler/scheduler/MySqlJobScheduler.java#L85">ScanDueJobs · 85–89</a></td><td><code>scheduledJobs</code></td><td>遍历一页快照，逐个传给 <code>TryClaim</code></td></tr>
+      <tr><td><a href="../src/main/java/com/xq/litescheduler/scheduler/MySqlJobScheduler.java#L177">TryClaim · 177–183</a></td><td><code class="new">nextFireTime</code></td><td>从 10:02:12 算出 10:03，传给 <code>Claim</code></td></tr>
+      <tr><td><a href="../src/main/java/com/xq/litescheduler/scheduler/JobClaimTransaction.java#L41">Claim · 41–55</a></td><td><code class="old">scheduledJob.nextFireTime()</code></td><td>取出 10:00，转成 <code>scheduledTime</code>，与版本一起核对</td></tr>
+      <tr><td><a href="../src/main/java/com/xq/litescheduler/scheduler/JobClaimTransaction.java#L60">Claim · 60–64</a></td><td><code class="old">scheduledTime</code></td><td>抢占成功后，把 10:00 写入本次执行</td></tr>
+    </tbody>
+  </table>
+  <h2 id="cursor">为什么翻页要用原快照？</h2>
+  <p>假设本页已满，最后一条是任务 42。任务 43 也在 10:00 到期，排在下一页。任务 42 的计划刚刚推进到了 10:03。</p>
+  <pre><code>cursor = scheduledJobs.getLast();</code></pre>
+  <p><a href="../src/main/java/com/xq/litescheduler/scheduler/MySqlJobScheduler.java#L101">第 101 行</a>拿到的仍是 <strong class="old">(10:00, 42)</strong>。<a href="../src/main/java/com/xq/litescheduler/scheduler/MySqlJobScheduler.java#L132">下一页的查询</a>允许相同时间、编号更大的任务，所以能读到 <strong>(10:00, 43)</strong>。如果从改过的 <strong class="new">(10:03, 42)</strong> 往后查，就会漏掉它。</p>
+</main>
+<footer><span>LiteScheduler　/　源码速查</span><a href="../lessons/0001-scheduled-job-snapshot.html">重新走一遍调度流程 →</a></footer>
+</body>
+</html>
