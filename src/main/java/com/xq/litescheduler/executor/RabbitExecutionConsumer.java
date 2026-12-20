@@ -10,6 +10,7 @@ import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
 import org.springframework.amqp.rabbit.listener.api.ChannelAwareMessageListener;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Bean;
 import org.springframework.dao.DataAccessException;
@@ -40,6 +41,8 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     private static final Logger logger = LoggerFactory.getLogger(RabbitExecutionConsumer.class);
     private final ObjectReader reader;
     private final ExecutionTransaction transaction;
+    @Autowired(required = false)
+    private BenchmarkEvents benchmarkEvents;
 
     /**
      * 设置消息解析和执行事务。
@@ -195,6 +198,9 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
             /** 在事务外执行一次打印。无入参，无返回值。 */
             @Override
             public void run() {
+                if (benchmarkEvents != null) {
+                    benchmarkEvents.Start(message);
+                }
                 Print(message, jobExecution);
             }
         }, null);

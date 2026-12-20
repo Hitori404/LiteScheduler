@@ -1,0 +1,54 @@
+package com.xq.litescheduler.api;
+
+import com.xq.litescheduler.leader.ClusterLeases;
+import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.amqp.core.Queue;
+import org.springframework.amqp.rabbit.listener.SimpleMessageListenerContainer;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.Map;
+
+/** 仅为容器提供进程级就绪检查，返回当前节点编号供故障演练核对。 */
+@RestController
+@ConditionalOnProperty(name = "litescheduler.deployment.enabled", havingValue = "true")
+public class DeploymentHealth {
+
+    private final JdbcClient jdbcClient;
+    private final ClusterLeases leases;
+    private final AmqpAdmin admin;
+    private final Queue queue;
+    private final SimpleMessageListenerContainer consumer;
+    private final int leaseSeconds;
+
+    /** 从数据库核对租约和本节点心跳，用队列管理器及消费容器检查实际连接。 */
+    public DeploymentHealth(JdbcClient jdbcClient, ClusterLeases leases, AmqpAdmin admin, Queue queue,
+                            SimpleMessageListenerContainer consumer,
+                            @Value("${litescheduler.cluster.lease-seconds:12}") int leaseSeconds) {
+        this.jdbcClient = jdbcClient;
+        this.leases = leases;
+        this.admin = admin;
+        this.queue = queue;
+        this.consumer = consumer;
+        this.leaseSeconds = leaseSeconds;
+    }
+
+    /** 没有有效 Leader、心跳或消费连接时返回 503，同名队列声明不一致时检查也会失败。 */
+    @GetMapping("/ready")
+    public ResponseEntity<Map<String, String>> Ready() {
+        boolean active = jdbcClient.sql("""
+                SELECT EXISTS (SELECT 1 FROM scheduler_node n JOIN leader_lease l ON l.lease_id = 1
+                               WHERE n.node_id = ? AND n.heartbeat_at > UTC_TIMESTAMP(6) - INTERVAL ? SECOND
+                                 AND l.owner_id IS NOT NULL AND l.lease_until > UTC_TIMESTAMP(6))
+                """).params(leases.NodeId(), leaseSeconds).query(Boolean.class).single();
+        if (!active || consumer.getActiveConsumerCount() < 1 || !queue.getName().equals(admin.declareQueue(queue))) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
+        }
+        return ResponseEntity.ok(Map.of("nodeId", leases.NodeId(), "queue", queue.getName()));
+    }
+}

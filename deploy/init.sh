@@ -1,0 +1,69 @@
+#!/bin/bash
+set -euo pipefail
+database=$MYSQL_DATABASE
+[[ "$database" =~ ^[a-z][a-z0-9_]{0,47}$ ]] || { echo "Invalid database name" >&2; exit 1; }
+export MYSQL_PWD=$(cat /run/db-admin/password)
+client=(mysql --protocol=TCP -hmysql -uroot --default-character-set=utf8mb4 --batch --skip-column-names)
+password=$(cat /run/db-client/spring.datasource.password)
+[[ "$password" =~ ^[a-f0-9]{48}$ ]] || exit 1
+
+# 用同一份建表脚本生成参照结构。忽略自增水位、注释、列位置及运行时行数。
+reference=lite_reference_$(openssl rand -hex 10)
+"${client[@]}" -e "CREATE DATABASE $reference"
+trap '"${client[@]}" -e "DROP DATABASE $reference"' EXIT
+"${client[@]}" "$reference" < /schema.sql
+if [[ "$LITE_MEASURE" == true ]]; then
+  [[ "$database" == lite_bench ]] || { echo "Benchmark requires lite_bench" >&2; exit 1; }
+  "${client[@]}" "$reference" < /deploy/measure.sql
+fi
+count=$("${client[@]}" "$database" -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()")
+if [[ "$count" == 0 ]]; then
+  "${client[@]}" "$database" < /schema.sql
+  if [[ "$LITE_MEASURE" == true ]]; then
+    "${client[@]}" "$database" < /deploy/measure.sql
+  fi
+fi
+
+# 入参为库名。按表、列、索引的完整定义排序，输出可重复比较的结构签名。
+SchemaSignature() {
+  "${client[@]}" "$1" -e "
+    SELECT table_name,engine FROM information_schema.tables
+      WHERE table_schema=DATABASE() ORDER BY table_name;
+    SELECT table_name,column_name,column_type,is_nullable,column_default,extra,generation_expression,collation_name
+      FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY table_name,column_name;
+    SELECT table_name,index_name,non_unique,seq_in_index,column_name,sub_part,collation,index_type,is_visible,expression
+      FROM information_schema.statistics WHERE table_schema=DATABASE() ORDER BY table_name,index_name,seq_in_index;
+  " | sha256sum
+}
+
+expected=$(SchemaSignature "$reference")
+actual=$(SchemaSignature "$database")
+if [[ "$actual" != "$expected" ]]; then
+  echo "schema mismatch: back up the database and follow docs/启动与建表.md. Check upgrade_scheduler_shards.sql and required indexes." >&2
+  exit 1
+fi
+ready=$("${client[@]}" "$database" -e "
+  SELECT (SELECT COUNT(*)=1 AND MIN(lease_id)=1 FROM leader_lease)
+     AND (SELECT COUNT(*)=16 AND MIN(shard_id)=0 AND MAX(shard_id)=15 FROM scheduler_shard)
+     AND NOT EXISTS (SELECT 1 FROM scheduler_job WHERE shard_id<>MOD(CRC32(CAST(job_id AS CHAR)),16))
+     AND NOT EXISTS (SELECT 1 FROM job_execution WHERE shard_id<>MOD(CRC32(CAST(job_id AS CHAR)),16))
+     AND NOT EXISTS (SELECT 1 FROM job_attempt a LEFT JOIN job_execution e USING(execution_id)
+                     WHERE e.execution_id IS NULL OR a.shard_id<>e.shard_id);")
+[[ "$ready" == 1 ]] || { echo "Invalid leader or shard data. Check docs/启动与建表.md" >&2; exit 1; }
+
+# 应用只能修改业务数据和租约，建表、删除和维护权限保留给初始化账号。
+"${client[@]}" "$database" <<SQL
+CREATE USER IF NOT EXISTS 'scheduler'@'%' IDENTIFIED BY '$password';
+GRANT SELECT,UPDATE ON $database.leader_lease TO 'scheduler'@'%';
+GRANT SELECT,UPDATE ON $database.scheduler_shard TO 'scheduler'@'%';
+GRANT SELECT,UPDATE,INSERT ON $database.scheduler_node TO 'scheduler'@'%';
+GRANT SELECT,UPDATE,INSERT ON $database.scheduler_job TO 'scheduler'@'%';
+GRANT SELECT,UPDATE,INSERT ON $database.job_execution TO 'scheduler'@'%';
+GRANT SELECT,UPDATE,INSERT ON $database.job_attempt TO 'scheduler'@'%';
+GRANT SELECT,UPDATE,INSERT ON $database.job_outbox TO 'scheduler'@'%';
+SQL
+if [[ "$LITE_MEASURE" == true ]]; then
+  "${client[@]}" "$database" -e "GRANT SELECT,INSERT ON $database.benchmark_event TO 'scheduler'@'%'"
+fi
+MYSQL_PWD=$password mysql -hmysql -uscheduler "$database" -e 'SELECT COUNT(*) AS shard_count FROM scheduler_shard'
+echo "LiteScheduler schema ready"
