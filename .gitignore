@@ -35,3 +35,4 @@ build/
 
 docs
 /config/application.properties
+/.litescheduler/

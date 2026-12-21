@@ -24,6 +24,12 @@ if [[ "$count" == 0 ]]; then
   fi
 fi
 
+if [[ "${LITE_CONSOLE:-false}" == true ]]; then
+  [[ "$database" == lite_scheduler && "$LITE_MEASURE" != true ]] || exit 1
+  "${client[@]}" "$reference" < /deploy/batches.sql
+  "${client[@]}" "$database" < /deploy/batches.sql
+fi
+
 # 入参为库名。按表、列、索引的完整定义排序，输出可重复比较的结构签名。
 SchemaSignature() {
   "${client[@]}" "$1" -e "
@@ -64,6 +70,23 @@ GRANT SELECT,UPDATE,INSERT ON $database.job_outbox TO 'scheduler'@'%';
 SQL
 if [[ "$LITE_MEASURE" == true ]]; then
   "${client[@]}" "$database" -e "GRANT SELECT,INSERT ON $database.benchmark_event TO 'scheduler'@'%'"
+fi
+if [[ "${LITE_CONSOLE:-false}" == true ]]; then
+  reader=$(cat /run/admin-client/password)
+  [[ "$reader" =~ ^[a-f0-9]{48}$ ]] || exit 1
+  "${client[@]}" "$database" <<SQL
+CREATE USER IF NOT EXISTS 'console_reader'@'%' IDENTIFIED BY '$reader';
+GRANT SELECT,UPDATE(stopped_at) ON $database.benchmark_batch TO 'scheduler'@'%';
+GRANT SELECT ON $database.benchmark_job TO 'scheduler'@'%';
+GRANT SELECT,INSERT,UPDATE(acked_at) ON $database.benchmark_delivery TO 'scheduler'@'%';
+GRANT EXECUTE ON PROCEDURE $database.register_benchmark TO 'scheduler'@'%';
+GRANT EXECUTE ON PROCEDURE $database.clean_benchmark TO 'scheduler'@'%';
+SQL
+  # 按通过结构校验的表逐一授权，避开 MySQL 库级授权中的下划线通配符。
+  for table in $("${client[@]}" "$reference" -e 'SHOW TABLES'); do
+    "${client[@]}" "$database" -e "GRANT SELECT ON $database.$table TO 'console_reader'@'%'"
+  done
+  MYSQL_PWD=$reader mysql -hmysql -uconsole_reader "$database" -e 'SELECT COUNT(*) FROM benchmark_batch'
 fi
 MYSQL_PWD=$password mysql -hmysql -uscheduler "$database" -e 'SELECT COUNT(*) AS shard_count FROM scheduler_shard'
 echo "LiteScheduler schema ready"
