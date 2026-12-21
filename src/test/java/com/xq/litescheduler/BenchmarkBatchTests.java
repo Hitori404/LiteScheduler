@@ -1,5 +1,12 @@
 package com.xq.litescheduler;
 
+import com.xq.litescheduler.executor.RabbitExecutionConsumer;
+import com.xq.litescheduler.messaging.MessageDispatcher;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.Queue;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.amqp.rabbit.support.DefaultMessagePropertiesConverter;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -26,7 +33,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /** 仅在已执行 deploy/batches.sql 的独立测试库运行。 */
-@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false",
+@SpringBootTest(properties = {"spring.rabbitmq.listener.simple.auto-startup=false", "litescheduler.background.enabled=false",
+        "litescheduler.dispatch.queue=batch-tests-${random.uuid}",
         "litescheduler.console.enabled=true", "console.token=batch-test"})
 @EnabledIfSystemProperty(named = "batches.test.mysql", matches = "true")
 @Transactional
@@ -108,6 +116,44 @@ class BenchmarkBatchTests {
                 .content("""
                         {"reportId":"%s","receipt":"%s"}
                         """.formatted(id, receipt));
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "batches.test.rabbit", matches = "true")
+    void cleanupWaitsForBothOriginalAndRepublishedDelivery(@Autowired MessageDispatcher dispatcher,
+            @Autowired RabbitTemplate rabbit, @Autowired Queue queue, @Autowired RabbitExecutionConsumer consumer)
+            throws Exception {
+        String job = success(create(id, 1)).get("jobIds").get(0).asString();
+        jdbc.sql("""
+                INSERT INTO job_execution (job_id,job_name,scheduled_time,status,current_attempt,created_at)
+                VALUES (?,'sample',UTC_TIMESTAMP(),'WAITING',1,UTC_TIMESTAMP())
+                """).param(job).update();
+        jdbc.sql("""
+                INSERT INTO job_outbox (execution_id,attempt_no,status,created_at)
+                SELECT execution_id,1,'PENDING',UTC_TIMESTAMP() FROM job_execution WHERE job_id=?
+                """).param(job).update();
+        assertThat(success(post(batch + "/stop")).get("remaining").asInt()).isOne();
+        dispatcher.Dispatch();
+        // 模拟发布成功、写回结果丢失，租约到期后同一消息再次发送。
+        jdbc.sql("""
+                UPDATE job_outbox o JOIN job_execution e USING(execution_id)
+                SET o.status='CLAIMED',o.lease_until=UTC_TIMESTAMP()-INTERVAL 1 SECOND WHERE e.job_id=?
+                """).param(job).update();
+        dispatcher.Dispatch();
+        for (int i = 0; i < 2; i++) {
+            http.perform(cleanup().header("X-Admin-Token", "batch-test")).andExpect(status().isConflict());
+            rabbit.execute(channel -> {
+                var raw = channel.basicGet(queue.getName(), false);
+                var props = new DefaultMessagePropertiesConverter()
+                        .toMessageProperties(raw.getProps(), raw.getEnvelope(), "UTF-8");
+                consumer.onMessage(new Message(raw.getBody(), props), channel);
+                return null;
+            });
+        }
+        var counts = success(cleanup()).path("counts");
+        for (String type : new String[]{"jobs","executions","messages","attempts"}) {
+            assertThat(counts.path(type).asInt()).isOne();
+        }
     }
 
     @Test

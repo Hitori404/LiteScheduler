@@ -1,6 +1,7 @@
 package com.xq.litescheduler.executor;
 
 import com.rabbitmq.client.Channel;
+import com.xq.litescheduler.messaging.BenchmarkDelivery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.AcknowledgeMode;
@@ -43,6 +44,8 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     private final ExecutionTransaction transaction;
     @Autowired(required = false)
     private BenchmarkEvents benchmarkEvents;
+    @Autowired(required = false)
+    private BenchmarkDelivery benchmarkDelivery;
 
     /**
      * 设置消息解析和执行事务。
@@ -95,6 +98,9 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
                 benchmarkEvents.BeforeAck(message);
             }
             channel.basicAck(tag, false);
+            if (benchmarkDelivery != null) {
+                benchmarkDelivery.afterAck(message.messageId(), delivery, channel);
+            }
             if (benchmarkEvents != null) {
                 benchmarkEvents.AfterAck(message, Boolean.TRUE.equals(delivery.getMessageProperties().isRedelivered()));
             }

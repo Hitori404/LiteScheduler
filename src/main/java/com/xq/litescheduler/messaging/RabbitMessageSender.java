@@ -12,6 +12,7 @@ import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
@@ -31,6 +32,8 @@ public class RabbitMessageSender {
     private final ObjectMapper objectMapper;
     private final String queueName;
     private final int confirmTimeoutMillis;
+    @Autowired(required = false)
+    private BenchmarkDelivery benchmarkDelivery;
 
     /**
      * 设置 RabbitMQ 连接、序列化方式和等待上限。
@@ -100,6 +103,9 @@ public class RabbitMessageSender {
             }
         };
         String failureReason = null;
+        if (benchmarkDelivery != null) {
+            benchmarkDelivery.beforePublish(message, outgoing);
+        }
         try {
             rabbitTemplate.send("", queueName, outgoing, correlation);
             Object result = CompletableFuture.anyOf(routeFailure, correlation.getFuture())
