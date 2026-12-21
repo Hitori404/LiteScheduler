@@ -1,0 +1,68 @@
+package com.xq.litescheduler;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.context.WebApplicationContext;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/** 仅在已执行 deploy/batches.sql 的独立测试库运行。 */
+@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false",
+        "litescheduler.console.enabled=true", "console.token=batch-test"})
+@EnabledIfSystemProperty(named = "batches.test.mysql", matches = "true")
+@Transactional
+class BenchmarkBatchTests {
+    @Autowired ObjectMapper mapper;
+    @Autowired JdbcClient jdbc;
+    MockMvc http;
+    final String id = UUID.randomUUID().toString();
+    final String batch = "/benchmark-batches/" + id;
+
+    @BeforeEach
+    void setup(@Autowired WebApplicationContext context) {
+        http = MockMvcBuilders.webAppContextSetup(context).build();
+    }
+
+    MockHttpServletRequestBuilder create(String run, int count) {
+        return post("/benchmark-batches").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"runId":"%s","count":%d,"cronExpression":"0 0 8 * * *"}
+                        """.formatted(run, count));
+    }
+
+    JsonNode success(MockHttpServletRequestBuilder request) throws Exception {
+        return mapper.readTree(http.perform(request.header("X-Admin-Token", "batch-test"))
+                .andExpect(status().is2xxSuccessful()).andReturn().getResponse().getContentAsByteArray());
+    }
+
+    @Test
+    void oneRegistrationPerRunAndNoOrdinaryJobCanJoin() throws Exception {
+        http.perform(create(id, 2)).andExpect(status().isForbidden());
+        http.perform(create(id, 501).header("X-Admin-Token", "batch-test")).andExpect(status().isBadRequest());
+        JsonNode first = success(create(id, 2));
+        assertThat(first.path("batchId").asString()).isEqualTo(id);
+        assertThat(first.path("registered").asInt()).isEqualTo(2);
+        assertThat(first.path("firstFireTime").asString()).endsWith("T00:00:00Z");
+        assertThat(first.path("jobIds").size()).isEqualTo(2);
+        assertThat(success(create(id, 2))).isEqualTo(first);
+        http.perform(create(id, 3).header("X-Admin-Token", "batch-test")).andExpect(status().isConflict());
+        for (JsonNode job : first.get("jobIds")) {
+            assertThat(success(get("/jobs/" + job.asString())).path("enabled").asBoolean()).isTrue();
+        }
+    }
+}
