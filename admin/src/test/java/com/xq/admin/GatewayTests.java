@@ -43,6 +43,38 @@ class GatewayTests {
     }
 
     @Test
+    void readKeepsCursorAndDoesNotExposeInternalRoutesOrHeaders() throws Exception {
+        scheduler.createContext("/jobs/7/executions", exchange -> {
+            if (exchange.getRequestHeaders().containsKey("X-Admin-Token")
+                    || !"limit=1&beforeExecutionId=101".equals(exchange.getRequestURI().getQuery())) {
+                exchange.sendResponseHeaders(400, -1);
+            } else {
+                byte[] data = "[{\"executionId\":100}]".getBytes();
+                exchange.sendResponseHeaders(200, data.length);
+                exchange.getResponseBody().write(data);
+            }
+            exchange.close();
+        });
+        http.perform(get("/api/scheduler/jobs/7/executions?limit=1&beforeExecutionId=101"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].executionId").value(100));
+        http.perform(get("/api/scheduler/ready")).andExpect(status().isNotFound());
+        http.perform(post("/api/scheduler/executions/42/retry-now")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void writesAreNeverReplayedAfterConnectionLoss() throws Exception {
+        AtomicInteger created = new AtomicInteger();
+        scheduler.createContext("/jobs", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            created.incrementAndGet();
+            exchange.close();
+        });
+        http.perform(post("/api/scheduler/jobs").contentType("application/json").content("{}"))
+                .andExpect(status().isBadGateway());
+        assertThat(created).hasValue(1);
+    }
+
+    @Test
     void retryKeepsInternalCredentialsAndConflictDetailOnOneHop() throws Exception {
         scheduler.createContext("/executions/42/retry-now", exchange -> {
             if (!"test-token".equals(exchange.getRequestHeaders().getFirst("X-Admin-Token"))

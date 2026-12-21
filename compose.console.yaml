@@ -1,0 +1,43 @@
+x-console: &console
+  image: ${COMPOSE_PROJECT_NAME}:console
+  environment:
+    LITESCHEDULER_CONSOLE_ENABLED: "true"
+
+x-extra: &extra
+  <<: *console
+  extends:
+    file: compose.yaml
+    service: app-b
+  profiles: [extra]
+
+services:
+  credentials:
+    environment:
+      LITE_CONSOLE: "true"
+    volumes:
+      - admin-client:/run/admin-client
+  db-init:
+    environment:
+      LITE_CONSOLE: "true"
+    volumes:
+      - admin-client:/run/admin-client:ro
+  mysql:
+    ports: ["127.0.0.1:13306:3306"]
+  app-a:
+    <<: *console
+    ports: !override ["127.0.0.1:8081:8080"]
+  app-b:
+    <<: *console
+    ports: !override ["127.0.0.1:8082:8080"]
+  app-c:
+    <<: *extra
+    ports: !override ["127.0.0.1:8083:8080"]
+  app-d:
+    <<: *extra
+    ports: !override ["127.0.0.1:8084:8080"]
+  app-e:
+    <<: *extra
+    ports: !override ["127.0.0.1:8085:8080"]
+
+volumes:
+  admin-client:

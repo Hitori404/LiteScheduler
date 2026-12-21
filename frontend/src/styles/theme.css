@@ -60,6 +60,7 @@ code, pre { font-family: "Cascadia Mono", Consolas, monospace; overflow-wrap: an
 .el-message-box .el-message-box__btns { position: sticky; bottom: 0; background: var(--el-bg-color-overlay); }
 .console { --rail: 216px; display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); min-height: 100dvh; }
 .console.collapsed { --rail: 64px; }
+.nav-shade { display: none; }
 .sidebar { background: #141820; border-right: 1px solid var(--line); position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; z-index: 12; }
 .brand, .group, .mast, .mast nav, .environment, .refresh, .tabs, .tabs div, .tabs a, .tabs button, .icon-button {
   display: flex; align-items: center; gap: 10px;
@@ -100,7 +101,7 @@ code, pre { font-family: "Cascadia Mono", Consolas, monospace; overflow-wrap: an
 @media (max-width: 960px) {
   .console { display: block; }
   .sidebar { position: fixed; width: var(--rail); }
-  .nav-shade { position: fixed; inset: 0; background: #05080da8; z-index: 11; }
+  .nav-shade { display: block; position: fixed; inset: 0; background: #05080da8; z-index: 11; }
   .collapsed .sidebar { display: none; }
   .workspace > main { padding: 14px; }
   .panel { padding: 14px; }

@@ -1,6 +1,6 @@
 name: litescheduler
 x-app: &app
-  image: litescheduler:local
+  image: ${LITE_IMAGE:-litescheduler:local}
   pull_policy: never
   depends_on:
     db-init:
