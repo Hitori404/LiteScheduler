@@ -19,7 +19,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /** 通过 HTTP 接口验证独立 MySQL 库中的计划生命周期和执行历史，每例结束回滚。 */
-@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false"})
+@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false",
+        "console.token=management-test-token"})
 @EnabledIfSystemProperty(named = "cluster.test.mysql", matches = "true")
 @Transactional
 class ManagementTests {
@@ -115,6 +116,39 @@ class ManagementTests {
         assertThat(execution.get("nextRetryTime").isNull()).isTrue();
         assertThat(execution.get("attempts").get(0).get("errorMessage").asString()).isEqualTo("打印失败");
         assertThat(Read("/jobs/" + jobId).get("enabled").booleanValue()).isTrue();
+    }
+
+    @Test
+    void RetryOnlyAdvancesTheObservedWaitingAttempt() throws Exception {
+        long jobId = CreateJob("提醒").get("jobId").longValue();
+        jdbcClient.sql("""
+                INSERT INTO job_execution (job_id, job_name, scheduled_time, status, current_attempt,
+                                           created_at, next_retry_time)
+                VALUES (?, '提醒', '2026-01-01', 'RETRY_WAIT', 2, UTC_TIMESTAMP(), '2099-01-01')
+                """).param(jobId).update();
+        String path = "/executions/" + Read("/jobs/" + jobId + "/executions").get(0).get("executionId").longValue();
+        mockMvc.perform(post(path + "/retry-now").header("X-Admin-Token", "management-test-token")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"expectedAttempt\":1}"))
+                .andExpect(status().isConflict());
+        assertThat(Read(path).get("nextRetryTime").asString()).startsWith("2099");
+        JsonNode advanced = null;
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(post(path + "/retry-now").header("X-Admin-Token", "management-test-token")
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"expectedAttempt\":2}"))
+                    .andExpect(status().isOk());
+            JsonNode execution = Read(path);
+            assertThat(execution.get("nextRetryTime").asString()).doesNotStartWith("2099");
+            assertThat(execution.get("currentAttempt").intValue()).isEqualTo(2);
+            assertThat(execution.get("status").asString()).isEqualTo("RETRY_WAIT");
+            if (advanced != null) {
+                assertThat(execution).isEqualTo(advanced);
+            }
+            advanced = execution;
+        }
+        mockMvc.perform(post(path + "/cancel")).andExpect(status().isOk());
+        mockMvc.perform(post(path + "/retry-now").header("X-Admin-Token", "management-test-token")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"expectedAttempt\":2}"))
+                .andExpect(status().isConflict());
     }
 
     /** 读取指定路径的成功响应，将 UTF-8 内容还原为 JSON。 */

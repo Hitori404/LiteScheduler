@@ -1,10 +1,13 @@
 package com.xq.litescheduler.api;
 
+import com.xq.litescheduler.executor.ExecutionTransaction;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.JsonNode;
 
 import java.util.List;
 import java.util.Optional;
@@ -18,10 +21,12 @@ public class ExecutionApi {
             FROM job_execution
             """;
     private final JdbcClient jdbcClient;
+    private final String token;
 
     /** 使用同一个 JDBC 客户端读取快照、锁定执行并处理取消。 */
-    public ExecutionApi(JdbcClient jdbcClient) {
+    public ExecutionApi(JdbcClient jdbcClient, @Value("${console.token:}") String token) {
         this.jdbcClient = jdbcClient;
+        this.token = token;
     }
 
     /** 按计划编号查询执行历史，返回小于上页末尾执行编号的一页记录。 */
@@ -52,6 +57,29 @@ public class ExecutionApi {
                 FROM job_attempt WHERE execution_id = ? ORDER BY attempt_no
                 """).param(executionId).query(AttemptView.class).list();
         return new ExecutionDetails(execution, attempts);
+    }
+
+    /** 只提前本轮重试的允许时间，下一次尝试和消息仍由持有分片的恢复控制器安排。 */
+    @PostMapping("/executions/{executionId}/retry-now")
+    @Transactional
+    public ExecutionView RetryNow(@PathVariable long executionId,
+                                  @RequestHeader(value = "X-Admin-Token", required = false) String supplied,
+                                  @RequestBody JsonNode request) {
+        AdminAccess.require(token, supplied);
+        JsonNode expected = request.path("expectedAttempt");
+        if (!expected.isIntegralNumber() || !expected.canConvertToInt() || expected.intValue() < 1) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请提供正整数 expectedAttempt");
+        }
+        ExecutionView current = Read(executionId, true);
+        if (!"RETRY_WAIT".equals(current.status()) || current.currentAttempt() != expected.intValue()
+                || current.currentAttempt() >= ExecutionTransaction.maxAttempts || current.nextRetryTime() == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "执行状态或尝试编号已变化，请重新查询");
+        }
+        jdbcClient.sql("""
+                UPDATE job_execution SET next_retry_time = UTC_TIMESTAMP(6)
+                WHERE execution_id = ? AND next_retry_time > UTC_TIMESTAMP(6)
+                """).param(executionId).update();
+        return Read(executionId, false);
     }
 
     /** 锁定指定执行后取消排队或业务重试。已取消时直接返回原结果。 */
