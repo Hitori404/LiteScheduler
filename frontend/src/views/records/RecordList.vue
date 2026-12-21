@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Clock3, Inbox, RefreshCw } from 'lucide-vue-next'
 import { ApiError, get } from '@/api/http'
@@ -10,19 +10,26 @@ import RecordFilters from './RecordFilters.vue'
 import ExecutionDetail from './ExecutionDetail.vue'
 import RecordStatus from './RecordStatus.vue'
 import RecordError from './RecordError.vue'
+import ExecutionConfirm from './ExecutionConfirm.vue'
+import ExecutionActions from './ExecutionActions.vue'
 
-const props = defineProps<{ kind: 'executions' | 'messages' }>()
+const props = defineProps<{ kind: 'executions' | 'messages' | 'failures' }>()
 const messages = props.kind === 'messages'
+const failures = props.kind === 'failures'
 const route = useRoute()
 const router = useRouter()
 const size = 20
+const failureStatus = computed(() => first(route.query, 'status') === 'FAILED' ? 'FAILED' : 'RETRY_WAIT')
+function switchFailure(status: string) {
+  router.push({ query: { ...route.query, status, page: undefined, detail: 'closed' } })
+}
 const page = computed(() => Math.max(1, parseInt(first(route.query, 'page')) || 1))
 const params = computed(() => {
   const q = route.query
   const keys = messages ? ['messageId', 'attemptNo'] : ['jobId', 'executorId']
   const filters = Object.fromEntries([...keys, 'executionId', 'from', 'to', 'batchId']
     .filter(k => first(q, k)).map(k => [k, first(q, k)]))
-  return { ...filters, status: values(q, 'status'), page: page.value, size,
+  return { ...filters, status: failures ? [failureStatus.value] : values(q, 'status'), page: page.value, size,
     includeBenchmarks: messages ? undefined : first(q, 'includeBenchmarks') === 'true' }
 })
 const cluster = messages ? undefined : useQuery(signal => get<{ writable: boolean }>('/api/cluster', {}, signal), 3000)
@@ -47,6 +54,20 @@ async function list(signal: AbortSignal): Promise<Page<Execution | Message>> {
   return get('/api/executions', q, signal)
 }
 const { data, loading, error, updatedAt, refresh } = useQuery(list, 3000, () => JSON.stringify([params.value, cursors.value]))
+const drawer = ref<InstanceType<typeof ExecutionDetail>>()
+const dialog = ref<InstanceType<typeof ExecutionConfirm>>()
+const notice = ref('')
+const failed = ref(false)
+watch(failureStatus, () => { notice.value = '' })
+function result(text: string, isError: boolean) {
+  notice.value = text
+  failed.value = isError
+  void refresh()
+  void drawer.value?.refresh()
+}
+function confirm(row: Execution, action: string) {
+  dialog.value?.confirm(row, action)
+}
 const executionRows = computed(() => (data.value?.items || []) as Execution[])
 const messageRows = computed(() => (data.value?.items || []) as Message[])
 const selectedId = computed(() => {
@@ -77,10 +98,19 @@ function flip(step: number) {
 
 <template>
   <div class="page record-page">
+    <div v-if="failures" class="toolbar">
+      <el-button-group>
+        <el-button v-for="(name, code) in { RETRY_WAIT: '等待重试', FAILED: '最终失败' }" :key="code"
+          :aria-pressed="failureStatus === code" :type="failureStatus === code ? 'primary' : 'default'"
+          @click="switchFailure(code)">{{ name }}</el-button>
+      </el-button-group>
+      <span class="muted">{{ failureStatus === 'FAILED' ? '已结束，仅可查看历史' : '含首次执行，最多尝试 3 次' }}</span>
+    </div>
     <RecordFilters :kind="kind" />
+    <el-alert v-if="notice" :title="notice" :type="failed ? 'error' : 'success'" show-icon @close="notice = ''" />
     <section class="panel">
       <div class="panel-head">
-        <h2>{{ messages ? '消息分发记录' : '执行记录' }}</h2>
+        <h2>{{ messages ? '消息分发记录' : failures ? '失败与重试' : '执行记录' }}</h2>
         <div class="toolbar">
           <span class="muted"><Clock3 :size="13" /> 上海时间 · {{ updatedAt ? formatTime(updatedAt) : '—' }} · 每 3 秒</span>
           <el-button :icon="RefreshCw" :disabled="loading" @click="refresh()">刷新</el-button>
@@ -115,7 +145,8 @@ function flip(step: number) {
         </table>
         <table v-else>
           <thead><tr>
-            <th>执行编号</th><th>任务快照</th><th>原定触发时间</th><th>状态</th><th>当前尝试</th><th>下次重试时间</th><th>操作</th>
+            <th>执行编号</th><th>任务快照</th><th>原定触发时间</th><th>状态</th><th>当前尝试</th>
+            <th v-if="failures">失败原因</th><th>下次重试时间</th><th>操作</th>
           </tr></thead>
           <tbody>
             <tr v-for="row in executionRows" :key="row.executionId">
@@ -124,10 +155,12 @@ function flip(step: number) {
               <td>{{ formatTime(row.scheduledTime) }}</td>
               <td><RecordStatus :code="row.status" /></td>
               <td>第 {{ row.currentAttempt }} 次</td>
+              <td v-if="failures"><RecordError :text="row.lastError" /></td>
               <td>{{ formatTime(row.nextRetryTime) }}</td>
               <td>
                 <router-link :to="detail(row.executionId)">详情</router-link>
                 <router-link :to="messagesFor(row.executionId, row.currentAttempt, router.resolve(detail(row.executionId)).fullPath)">消息</router-link>
+                <ExecutionActions :row="row" :disabled="!writable || !!error" @confirm="confirm" />
               </td>
             </tr>
           </tbody>
@@ -144,8 +177,14 @@ function flip(step: number) {
         <el-button :disabled="lastPage" @click="flip(1)">下一页</el-button>
       </footer>
     </section>
-    <ExecutionDetail v-if="selectedId" :key="selectedId" :id="selectedId" :offline="offline"
-      @close="router.replace(detail(''))" />
+    <ExecutionDetail v-if="selectedId" ref="drawer" :key="selectedId" :id="selectedId" :offline="offline"
+      @close="router.replace(detail(''))">
+      <template #default="{ row, stale }">
+        <el-alert v-if="notice" :title="notice" :type="failed ? 'error' : 'success'" @close="notice = ''" />
+        <ExecutionActions :row="row" :disabled="!writable || stale || !!error" @confirm="confirm" />
+      </template>
+    </ExecutionDetail>
+    <ExecutionConfirm v-if="!messages" ref="dialog" :disabled="!writable || !!error" @result="result" />
   </div>
 </template>
 

@@ -5,6 +5,7 @@ import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Executions from '@/views/records/Executions.vue'
 import Messages from '@/views/records/Messages.vue'
+import Failures from '@/views/records/Failures.vue'
 
 const original = axios.defaults.adapter
 enableAutoUnmount(afterEach)
@@ -33,6 +34,7 @@ async function visit(path: string, respond: (url: URL, method: string, body?: st
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/executions', component: Executions },
     { path: '/messages', component: Messages },
+    { path: '/failures', component: Failures },
   ] })
   await router.push(path)
   const view = mount(RouterView, { attachTo: document.body, global: { plugins: [router, ElementPlus] } })
@@ -96,4 +98,31 @@ it('深链打开执行详情，按当前尝试定位消息，发布确认与领�
   expect(view.text()).not.toContain('执行成功')
   await click('返回执行详情')
   expect(document.body.textContent).toContain('打印失败')
+})
+
+it('立即重试仅提交确认时的尝试号一次，状态冲突后重读，最终失败只读', async () => {
+  let stale = false
+  const writes: unknown[] = []
+  const retry = { ...execution, executionId: '42', status: 'RETRY_WAIT', currentAttempt: 2,
+    lastError: '业务超时', nextRetryTime: '2026-12-20T16:03:00Z' }
+  const view = await visit('/failures', ({ pathname, searchParams: q }, method, body) => {
+    if (method === 'post') {
+      writes.push([pathname, body])
+      stale = true
+      return Object.assign(new Error('执行已进入下一次尝试'), { name: '409' })
+    }
+    if (q.get('status') === 'FAILED') return page([{ ...retry, currentAttempt: 3, status: 'FAILED', nextRetryTime: null }])
+    return page(q.get('status') === 'RETRY_WAIT' && !stale ? [retry] : [])
+  })
+  expect(view.text()).toContain('业务超时')
+  await click('立即重试')
+  expect(document.body.textContent).toContain('执行 #42')
+  await Promise.all([click('确认提前重试'), click('确认提前重试')])
+  expect(writes).toEqual([['/api/executions/42/retry-now', '{"expectedAttempt":2}']])
+  expect(document.body.textContent).toContain('执行已进入下一次尝试')
+  expect(view.text()).toContain('无匹配记录')
+  await click('最终失败')
+  expect(view.text()).toContain('业务超时')
+  expect(view.text()).not.toContain('立即重试')
+  expect(view.text()).not.toContain('取消重试')
 })

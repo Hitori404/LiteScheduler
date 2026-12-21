@@ -55,7 +55,7 @@ function apply(reset = false) {
       form.value?.querySelector<HTMLInputElement>('[name="to"]')?.focus()
       return
     }
-    if (selected.value.length) query.status = selected.value
+    if (selected.value.length && props.kind !== 'failures') query.status = selected.value
     if (enabled.value) query.includeBenchmarks = 'true'
   }
   if (reset) {
@@ -64,6 +64,7 @@ function apply(reset = false) {
     enabled.value = false
     invalid.value = ''
   }
+  if (props.kind === 'failures' && first(route.query, 'status') === 'FAILED') query.status = 'FAILED'
   router.push({ query })
 }
 </script>
@@ -73,7 +74,7 @@ function apply(reset = false) {
     <label v-for="[name,label] in fields" :key="name">{{ label }}
       <el-input v-model="filters[name]" :name="name" :aria-label="label" placeholder="全部" clearable />
     </label>
-    <label>{{ stateLabel }}
+    <label v-if="kind !== 'failures'">{{ stateLabel }}
       <el-select v-model="selected" :aria-label="stateLabel" multiple collapse-tags collapse-tags-tooltip clearable placeholder="全部状态">
         <el-option v-for="([text], code) in (messages ? messageStatuses : statuses)" :key="code" :label="text" :value="code" />
       </el-select>

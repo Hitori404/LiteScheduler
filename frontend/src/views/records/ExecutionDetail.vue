@@ -89,6 +89,7 @@ defineExpose({ refresh })
       </template>
     </div>
     <template #footer>
+      <slot v-if="data" :row="data" :stale="!!error" />
       <el-button @click="$emit('close')">返回列表</el-button>
     </template>
   </el-drawer>
