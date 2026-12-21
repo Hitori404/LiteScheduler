@@ -58,8 +58,7 @@ async function copy() {
 </template>
 
 <style scoped>
-.workspace { padding: 20px }
-.panel-head { display: flex; align-items: center; gap: 10px }
+.panel-head { justify-content: flex-start }
 .panel-head small { margin-left: auto; font-weight: normal }
 .fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(115px,30%),1fr)); gap: 8px; margin-top: 20px }
 .fields > div { display: grid; gap: 7px; text-align: center; padding: 12px 0; border: 1px solid var(--line); border-radius: 5px }
@@ -68,7 +67,7 @@ code { color: var(--accent) }
 p { margin: 14px 0 22px; font-size: 13px; line-height: 1.8 }
 .example { width: 100%; padding: 17px 20px; display: flex; text-align: left; color: inherit; align-items: center; gap: 12px; flex-wrap: wrap; border: 0; border-top: 1px solid var(--line); background: transparent; font: inherit; cursor: pointer }
 .example:hover { background: #7eabff0e }
-.example code { width: 35%; min-width: 180px }
+.example code { width: 35%; min-width: min(180px, 100%) }
 .example svg { margin-left: auto; color: var(--muted) }
 .embedded .fields { grid-template-columns: repeat(3,1fr) }
 .embedded .example { padding: 12px; gap: 6px }
