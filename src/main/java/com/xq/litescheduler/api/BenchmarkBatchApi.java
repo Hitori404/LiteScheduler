@@ -61,6 +61,35 @@ public class BenchmarkBatchApi {
                 "stopped", batch.stoppedAt() != null, "cleaned", batch.cleanedAt() != null);
     }
 
+    @PostMapping("/{id}/stop")
+    public Map<String, Object> stop(@RequestHeader(value = "X-Admin-Token", required = false) String provided,
+                                    @PathVariable String id) {
+        AdminAccess.require(token, provided);
+        checkId(id);
+        Batch batch = lockBatch(id);
+        if (batch.stoppedAt() == null) {
+            // 与计划推进争用同一行锁，取得全部锁后再记录截止时间。
+            int paused = jdbc.sql("""
+                    UPDATE benchmark_job b JOIN scheduler_job j ON j.job_id = b.job_id
+                    SET j.enabled = FALSE, j.version = j.version + 1
+                    WHERE b.batch_id = ? AND j.enabled = TRUE
+                    """).param(id).update();
+            if (paused != batch.registered()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "压测计划归属或状态异常");
+            }
+            jdbc.sql("UPDATE benchmark_batch SET stopped_at = UTC_TIMESTAMP(6) WHERE batch_id = ?")
+                    .param(id).update();
+            batch = lockBatch(id);
+        }
+        long remaining = jdbc.sql("""
+                SELECT COUNT(*) FROM benchmark_job b JOIN job_execution e ON e.job_id = b.job_id
+                WHERE b.batch_id = ? AND e.status NOT IN ('SUCCESS','FAILED','CANCELLED')
+                """).param(id).query(Long.class).single();
+        return Map.of("batchId", id, "paused", batch.registered(), "remaining", remaining,
+                "stopped", true, "stoppedAt", batch.stoppedAt().toInstant(ZoneOffset.UTC),
+                "cleaned", batch.cleanedAt() != null);
+    }
+
     private void checkId(String id) {
         try {
             if (UUID.fromString(id).toString().equals(id)) return;

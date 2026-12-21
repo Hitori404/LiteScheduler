@@ -1,6 +1,7 @@
 package com.xq.litescheduler.api;
 
 import com.xq.litescheduler.job.ScheduleTime;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -23,6 +24,8 @@ public class JobApi {
             """;
     private final JdbcClient jdbcClient;
     private final ScheduleTime scheduleTime;
+    @Value("${litescheduler.console.enabled:false}")
+    private boolean consoleEnabled;
 
     /** 使用数据库客户端保存计划，使用统一时钟计算下次触发点。 */
     public JobApi(JdbcClient jdbcClient, ScheduleTime scheduleTime) {
@@ -98,6 +101,7 @@ public class JobApi {
         JobView job = Current(jobId, request);
         LocalDateTime next = job.nextFireTime();
         if (!cron.equals(job.cronExpression())) {
+            RequireOrdinary(jobId);
             next = NextTime(cron);
         }
         return Save(job, name, cron, next, job.enabled());
@@ -108,6 +112,7 @@ public class JobApi {
     @Transactional
     public JobView Pause(@PathVariable long jobId, @RequestBody JsonNode request) {
         JobView job = Current(jobId, request);
+        RequireOrdinary(jobId);
         if (!job.enabled()) {
             throw Conflict();
         }
@@ -119,10 +124,18 @@ public class JobApi {
     @Transactional
     public JobView Resume(@PathVariable long jobId, @RequestBody JsonNode request) {
         JobView job = Current(jobId, request);
+        RequireOrdinary(jobId);
         if (job.enabled()) {
             throw Conflict();
         }
         return Save(job, job.jobName(), job.cronExpression(), NextTime(job.cronExpression()), true);
+    }
+
+    private void RequireOrdinary(long jobId) {
+        if (consoleEnabled && jdbcClient.sql("SELECT 1 FROM benchmark_job WHERE job_id = ?")
+                .param(jobId).query(Integer.class).optional().isPresent()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "压测计划仅可改名，启停和触发规则由批次统一管理");
+        }
     }
 
     /** 核对请求中明确提供的非负整数版本并返回对应编号的当前计划。 */

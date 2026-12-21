@@ -51,6 +51,28 @@ class BenchmarkBatchTests {
     }
 
     @Test
+    void stopFreezesOnlyRegisteredJobsAndRetainsTheirIdentityAfterRename() throws Exception {
+        String path = "/jobs/" + success(create(id, 1)).path("jobIds").get(0).asString();
+        String other = "/jobs/" + success(create(UUID.randomUUID().toString(), 1)).path("jobIds").get(0).asString();
+        http.perform(post(path + "/pause").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"version\":0}")).andExpect(status().isConflict());
+        http.perform(put(path).contentType(MediaType.APPLICATION_JSON).content("""
+                {"jobName":"test","version":0,"cronExpression":"* * * * * *"}
+                """)).andExpect(status().isConflict());
+        success(put(path).contentType(MediaType.APPLICATION_JSON).content("""
+                {"jobName":"renamed","version":0,"cronExpression":"0 0 8 * * *"}
+                """));
+        JsonNode stopped = success(post(batch + "/stop"));
+        assertThat(stopped.path("paused").asInt()).isOne();
+        assertThat(stopped.path("remaining").asInt()).isZero();
+        assertThat(success(post(batch + "/stop"))).isEqualTo(stopped);
+        assertThat(success(get(path)).path("enabled").asBoolean()).isFalse();
+        assertThat(success(get(other)).path("enabled").asBoolean()).isTrue();
+        http.perform(post(path + "/resume").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"version\":2}")).andExpect(status().isConflict());
+    }
+
+    @Test
     void oneRegistrationPerRunAndNoOrdinaryJobCanJoin() throws Exception {
         http.perform(create(id, 2)).andExpect(status().isForbidden());
         http.perform(create(id, 501).header("X-Admin-Token", "batch-test")).andExpect(status().isBadRequest());
