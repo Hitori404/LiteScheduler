@@ -4,6 +4,7 @@ test('管理接口不可用仍可浏览六组菜单与十五个入口，刷新�
   await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({ status: 503, body: '' }))
   await page.goto('/')
   await expect(page).toHaveURL(/#\/dashboard$/)
+  await expect(page.getByRole('main')).toBeInViewport()
   const nav = page.getByRole('navigation', { name: '主导航' })
   const tabs = page.getByRole('navigation', { name: '已打开页面' })
   const position = page.getByRole('navigation', { name: '当前位置' })
