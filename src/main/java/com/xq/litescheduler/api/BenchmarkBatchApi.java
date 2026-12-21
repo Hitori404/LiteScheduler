@@ -4,6 +4,7 @@ import com.xq.litescheduler.job.ScheduleTime;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -14,6 +15,13 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.UUID;
+import java.security.MessageDigest;
+import java.sql.SQLException;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.util.HexFormat;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /** 内部批次写入口。与定时计划、执行记录和待发消息共用数据库事务。 */
 @RestController
@@ -88,6 +96,42 @@ public class BenchmarkBatchApi {
         return Map.of("batchId", id, "paused", batch.registered(), "remaining", remaining,
                 "stopped", true, "stoppedAt", batch.stoppedAt().toInstant(ZoneOffset.UTC),
                 "cleaned", batch.cleanedAt() != null);
+    }
+
+    @DeleteMapping("/{id}/details")
+    public Map<String, Object> clean(@RequestHeader(value = "X-Admin-Token", required = false) String provided,
+                                     @PathVariable String id, @RequestBody(required = false) JsonNode proof) {
+        AdminAccess.require(token, provided);
+        checkId(id);
+        if (proof == null || !id.equals(proof.path("reportId").asString(""))
+                || !MessageDigest.isEqual(receipt(id).getBytes(StandardCharsets.UTF_8),
+                proof.path("receipt").asString("").getBytes(StandardCharsets.UTF_8))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "缺少本批次报告的有效持久化凭据");
+        }
+        Batch batch = lockBatch(id);
+        try {
+            Counts counts = jdbc.sql("CALL clean_benchmark(?)").param(id).query(Counts.class).single();
+            return Map.of("batchId", id, "reportId", id, "cleaned", true,
+                    "alreadyCleaned", batch.cleanedAt() != null, "counts", counts);
+        } catch (DataAccessException ex) {
+            if (ex.getMostSpecificCause() instanceof SQLException sql && "45000".equals(sql.getSQLState())) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, sql.getMessage());
+            }
+            throw ex;
+        }
+    }
+
+    private record Counts(long jobs, long executions, long attempts, long messages) {}
+
+    private String receipt(String id) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(token.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(("saved-cluster-report/" + id)
+                    .getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("无法核验报告凭据", e);
+        }
     }
 
     private void checkId(String id) {
