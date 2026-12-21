@@ -49,6 +49,10 @@ public class ExecutionTransaction {
         this.retryBaseSeconds = retryBaseSeconds;
     }
 
+    public String ExecutorId() {
+        return executorId;
+    }
+
     /** 启动消费前检查执行和尝试表，防止旧库收到消息后陷入等待。无入参，无返回值。 */
     public void CheckSchema() {
         jdbcClient.sql("""
