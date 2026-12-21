@@ -165,6 +165,68 @@ class QueryApi {
         params.put("statuses", any ? List.of("") : statuses);
     }
 
+    record Bucket(Instant from, Instant to, Map<String, Long> statusCounts) {}
+
+    record Overview(Instant sampledAt, Instant from, Instant to, long jobCount, long retryWaiting,
+                    Map<String, Long> statusCounts, List<Bucket> buckets, List<Execution> recentExecutions) {}
+
+    private Map<String, Long> zeroCounts() {
+        return new LinkedHashMap<>(Map.of("SUCCESS", 0L, "WAITING", 0L, "RUNNING", 0L, "RETRY_WAIT", 0L,
+                "CANCELLED", 0L, "FAILED", 0L));
+    }
+
+    @GetMapping("/overview")
+    Overview overview(@RequestParam(required = false) Instant from, @RequestParam(required = false) Instant to,
+                      @RequestParam(defaultValue = "hour") String bucket,
+                      @RequestParam(defaultValue = "false") boolean includeBenchmarks) {
+        int seconds = switch (bucket) {
+            case "hour" -> 3600;
+            case "minute" -> 60;
+            default -> throw new ResponseStatusException(BAD_REQUEST, "仅支持按小时或分钟汇总");
+        };
+        Instant sample = Instant.now();
+        ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+        if (from == null) {
+            from = sample.atZone(shanghai).toLocalDate().atStartOfDay(shanghai).toInstant();
+        }
+        if (to == null) {
+            to = from.plus(Duration.ofDays(1));
+        }
+        if (Duration.between(from, to).compareTo(Duration.ofSeconds(seconds * 10080L)) > 0) {
+            throw new ResponseStatusException(BAD_REQUEST, "时间范围过大，请缩短范围或按小时汇总");
+        }
+        var params = filters(includeBenchmarks, null);
+        window(params, from, to, null);
+        params.put("width", seconds);
+        List<Bucket> buckets = new ArrayList<>();
+        for (Instant start = from; start.isBefore(to); start = start.plusSeconds(seconds)) {
+            Instant end = start.plusSeconds(seconds);
+            buckets.add(new Bucket(start, end.isAfter(to) ? to : end, zeroCounts()));
+        }
+        Map<String, Long> totals = zeroCounts();
+        jdbc.sql("""
+                SELECT FLOOR(TIMESTAMPDIFF(SECOND, CAST(:start AS DATETIME(6)), e.scheduled_time) / :width) AS slot,
+                       e.status, COUNT(*) AS amount
+                """ + EXECUTIONS + " GROUP BY slot, e.status").params(params).query((rs, row) -> {
+            String status = rs.getString("status");
+            long amount = rs.getLong("amount");
+            totals.merge(status, amount, Long::sum);
+            buckets.get(rs.getInt("slot")).statusCounts().put(status, amount);
+            return status;
+        }).list();
+        long jobs = jdbc.sql("""
+                SELECT COUNT(*) FROM scheduler_job j LEFT JOIN benchmark_job b ON b.job_id = j.job_id
+                WHERE :included OR b.batch_id IS NULL
+                """).params(params).query(Long.class).single();
+        long waiting = jdbc.sql("""
+                SELECT COUNT(*) FROM job_execution e LEFT JOIN benchmark_job b ON b.job_id = e.job_id
+                WHERE e.status = 'RETRY_WAIT' AND (:included OR b.batch_id IS NULL)
+                """).params(params).query(Long.class).single();
+        var recent = jdbc.sql(EXECUTION_FIELDS + EXECUTIONS + RECENT + " LIMIT 10")
+                .params(params).query(Execution.class).list();
+        return new Overview(sample, from, to, jobs, waiting, totals, buckets, recent);
+    }
+
     private Map<String, Object> filters(boolean include, String batch) {
         Map<String, Object> params = new HashMap<>();
         params.put("included", include || batch != null);

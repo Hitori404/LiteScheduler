@@ -54,6 +54,24 @@ class QueryTests {
     }
 
     @Test
+    void overviewAndDrilldownUseTheSameHalfOpenShanghaiDay() throws Exception {
+        String range = "?from=2026-12-20T16:00:00Z&to=2026-12-20T16:02:00Z";
+        read("/api/overview" + range + "&bucket=minute")
+                .andExpect(status().isOk()).andExpect(jsonPath("$.jobCount").value(21))
+                .andExpect(jsonPath("$.statusCounts.SUCCESS").value(1))
+                .andExpect(jsonPath("$.statusCounts.RETRY_WAIT").value(0))
+                .andExpect(jsonPath("$.retryWaiting").value(1))
+                .andExpect(jsonPath("$.buckets.length()").value(2))
+                .andExpect(jsonPath("$.buckets[0].statusCounts.SUCCESS").value(1))
+                .andExpect(jsonPath("$.buckets[1].statusCounts.FAILED").value(1))
+                .andExpect(jsonPath("$.recentExecutions[0].executionId").value(44));
+        read("/api/executions" + range).andExpect(jsonPath("$.total").value(2));
+        read("/api/overview" + range + "&includeBenchmarks=true")
+                .andExpect(jsonPath("$.jobCount").value(22))
+                .andExpect(jsonPath("$.statusCounts.SUCCESS").value(2));
+    }
+
+    @Test
     void trackExecutionAcrossAttemptsAndMessagesWithoutExposingCredentials() throws Exception {
         read("/api/executions?status=SUCCESS&status=FAILED&executorId=worker")
                 .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
