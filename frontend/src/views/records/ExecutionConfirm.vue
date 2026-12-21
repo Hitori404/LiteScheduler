@@ -54,5 +54,5 @@ async function submit() {
 </template>
 
 <style scoped>
-p { line-height:1.7; overflow-wrap:anywhere }
+p { margin-top:10px; line-height:1.7; overflow-wrap:anywhere }
 </style>

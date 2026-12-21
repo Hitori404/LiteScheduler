@@ -20,10 +20,10 @@ const execution = {
 }
 const page = <T>(items: T[]) => ({ items, total: items.length, size: 20, page: 1 })
 
-async function visit(path: string, respond: (url: URL, method: string, body?: string) => unknown) {
+async function visit(path: string, respond: (url: URL, method: string, body?: string) => unknown, writable = true) {
   axios.defaults.adapter = async config => {
     const url = new URL(axios.getUri(config), location.href)
-    const data = url.pathname === '/api/cluster' ? { writable: true } :
+    const data = url.pathname === '/api/cluster' ? { writable } :
       await respond(url, config.method!, config.data)
     const status = data instanceof Error ? Number(data.name) : 200
     const response = { data: JSON.stringify(data instanceof Error ? { detail: data.message } : data),
@@ -125,4 +125,18 @@ it('立即重试仅提交确认时的尝试号一次，状态冲突后重读，�
   expect(view.text()).toContain('业务超时')
   expect(view.text()).not.toContain('立即重试')
   expect(view.text()).not.toContain('取消重试')
+})
+
+it('实例离线时抽屉读取管理服务的历史，说明只读原因且禁止取消', async () => {
+  const queued = { ...execution, executionId: '42', status: 'WAITING' }
+  await visit('/executions?executionId=42', ({ pathname }) => {
+    if (pathname.startsWith('/api/scheduler/')) return Object.assign(new Error('未就绪'), { name: '503' })
+    if (pathname === '/api/executions/42') return { ...queued, attempts: [] }
+    return pathname === '/api/messages' ? page([]) : page([queued])
+  }, false)
+  const drawer = document.querySelector('[role="dialog"]')!
+  expect(drawer.textContent).toContain('管理服务只读查询')
+  expect(drawer.textContent).toContain('无可写调度实例')
+  const cancel = Array.from(drawer.querySelectorAll('button')).find(e => e.textContent?.includes('取消本次执行'))
+  expect(cancel?.disabled).toBe(true)
 })

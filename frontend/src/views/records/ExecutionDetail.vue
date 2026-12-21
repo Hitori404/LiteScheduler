@@ -53,6 +53,7 @@ defineExpose({ refresh })
         <el-button :icon="RefreshCw" :disabled="loading" @click="refresh()">刷新详情</el-button>
       </div>
       <p v-if="error" role="alert">{{ data ? '数据已过期 · ' : '' }}{{ error }}</p>
+      <p v-if="offline" class="muted">无可写调度实例，仅可查看历史记录。</p>
       <p v-if="!data && loading" class="muted">正在加载详情…</p>
       <template v-if="data">
         <section class="panel snapshot">

@@ -199,6 +199,9 @@ a { color:var(--accent); margin-right:12px }
 }
 table { width:100%; border-collapse:collapse; font-size:13px; white-space:nowrap; font-variant-numeric:tabular-nums }
 th, td { text-align:left; padding:13px 15px; border-bottom:1px solid var(--line) }
+@media(max-width:1360px) {
+  th, td { padding-inline:8px }
+}
 th { font-size:12px; font-weight:500; color:var(--muted); background:#8298b50d }
 tbody tr:hover { background:#6f9bf50c }
 .record-id { user-select:all; font:13px ui-monospace,Consolas,monospace }
