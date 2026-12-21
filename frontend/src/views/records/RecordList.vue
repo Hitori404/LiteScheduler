@@ -5,29 +5,37 @@ import { Clock3, Inbox, RefreshCw } from 'lucide-vue-next'
 import { ApiError, get } from '@/api/http'
 import { formatTime } from '@/utils/time'
 import { useQuery } from '@/composables/useQuery'
-import { first, validId, statuses, values, type Execution, type Page } from './records'
+import { first, validId, values, messagesFor, type Execution, type Message, type Page } from './records'
 import RecordFilters from './RecordFilters.vue'
+import ExecutionDetail from './ExecutionDetail.vue'
+import RecordStatus from './RecordStatus.vue'
+import RecordError from './RecordError.vue'
 
-const props = defineProps<{ kind: 'executions' }>()
+const props = defineProps<{ kind: 'executions' | 'messages' }>()
+const messages = props.kind === 'messages'
 const route = useRoute()
 const router = useRouter()
 const size = 20
 const page = computed(() => Math.max(1, parseInt(first(route.query, 'page')) || 1))
 const params = computed(() => {
   const q = route.query
-  const filters = Object.fromEntries(['jobId', 'executionId', 'from', 'to', 'executorId', 'batchId']
+  const keys = messages ? ['messageId', 'attemptNo'] : ['jobId', 'executorId']
+  const filters = Object.fromEntries([...keys, 'executionId', 'from', 'to', 'batchId']
     .filter(k => first(q, k)).map(k => [k, first(q, k)]))
   return { ...filters, status: values(q, 'status'), page: page.value, size,
-    includeBenchmarks: first(q, 'includeBenchmarks') === 'true' }
+    includeBenchmarks: messages ? undefined : first(q, 'includeBenchmarks') === 'true' }
 })
-const cluster = useQuery(signal => get<{ writable: boolean }>('/api/cluster', {}, signal), 3000)
-const writable = computed(() => cluster.data.value?.writable === true && !cluster.error.value)
+const cluster = messages ? undefined : useQuery(signal => get<{ writable: boolean }>('/api/cluster', {}, signal), 3000)
+const writable = computed(() => cluster?.data.value?.writable === true && !cluster.error.value)
+const offline = computed(() => cluster?.data.value?.writable === false)
 const cursors = computed(() => values(route.query, 'cursor'))
-async function list(signal: AbortSignal): Promise<Page<Execution>> {
+async function list(signal: AbortSignal): Promise<Page<Execution | Message>> {
   const q = params.value
+  if (messages) return get('/api/messages', q, signal)
   const jobId = first(route.query, 'jobId')
-  if (validId(jobId) && !q.status.length && !q.includeBenchmarks && Object.keys(q).length === 5 &&
-      cursors.value.length === page.value - 1 && cluster.data.value?.writable !== false) {
+  const scoped = ['executionId', 'executorId', 'batchId', 'from', 'to'].some(k => first(route.query, k))
+  if (validId(jobId) && !q.status.length && !q.includeBenchmarks && !scoped &&
+      cursors.value.length === page.value - 1 && !offline.value) {
     try {
       const items = await get<Execution[]>('/api/scheduler/jobs/' + jobId + '/executions',
         { limit: size, beforeExecutionId: cursors.value.at(-1) }, signal)
@@ -39,6 +47,23 @@ async function list(signal: AbortSignal): Promise<Page<Execution>> {
   return get('/api/executions', q, signal)
 }
 const { data, loading, error, updatedAt, refresh } = useQuery(list, 3000, () => JSON.stringify([params.value, cursors.value]))
+const executionRows = computed(() => (data.value?.items || []) as Execution[])
+const messageRows = computed(() => (data.value?.items || []) as Message[])
+const selectedId = computed(() => {
+  const id = first(route.query, 'detail') || first(route.query, 'executionId')
+  return !messages && validId(id) ? id : ''
+})
+function detail(id: string) {
+  return { query: { ...route.query, detail: id || (route.query.executionId ? 'closed' : undefined) } }
+}
+function returnTo(id: string) {
+  const origin = first(route.query, 'origin')
+  if (/^\/(executions|failures)\?/.test(origin)) {
+    const query = router.resolve(origin).query
+    if ((first(query, 'detail') || first(query, 'executionId')) === id) return origin
+  }
+  return { path: '/executions', query: { executionId: id } }
+}
 const lastPage = computed(() => !data.value || (data.value.total == null
   ? data.value.items.length < size : page.value * size >= data.value.total))
 
@@ -55,29 +80,55 @@ function flip(step: number) {
     <RecordFilters :kind="kind" />
     <section class="panel">
       <div class="panel-head">
-        <h2>执行记录</h2>
+        <h2>{{ messages ? '消息分发记录' : '执行记录' }}</h2>
         <div class="toolbar">
           <span class="muted"><Clock3 :size="13" /> 上海时间 · {{ updatedAt ? formatTime(updatedAt) : '—' }} · 每 3 秒</span>
           <el-button :icon="RefreshCw" :disabled="loading" @click="refresh()">刷新</el-button>
         </div>
       </div>
+      <p v-if="messages" class="note">发布确认仅表示消息系统已接收。消费确认与业务结果需另行核实。消息重发沿用原编号，业务重试会生成新消息。</p>
+      <p v-else-if="offline || cluster?.error.value" class="note">{{ offline ? '无可写调度实例' : '实例状态未采集' }}，仅可查看历史记录。</p>
       <div v-if="error" role="alert">{{ data ? '数据已过期 · ' : '' }}{{ error }}
         <el-button link type="primary" @click="refresh()">重新加载</el-button>
       </div>
       <div v-if="!data && !error" class="record-empty">正在加载记录…</div>
       <div v-if="data" class="record-scroll">
-        <table>
+        <table v-if="messages">
           <thead><tr>
-            <th>执行编号</th><th>任务快照</th><th>原定触发时间</th><th>状态</th><th>当前尝试</th><th>下次重试时间</th>
+            <th>消息编号</th><th>执行编号</th><th>尝试</th><th>发布状态</th><th>连续发布失败次数</th>
+            <th>最近错误</th><th>创建时间</th><th>下次发送时间</th><th>发布确认时间</th><th>关联</th>
           </tr></thead>
           <tbody>
-            <tr v-for="row in data.items" :key="row.executionId">
+            <tr v-for="msg in messageRows" :key="msg.messageId">
+              <td class="record-id">{{ msg.messageId }}</td>
+              <td class="record-id">{{ msg.executionId }}</td>
+              <td>第 {{ msg.attemptNo }} 次</td>
+              <td><RecordStatus message :code="msg.status" /></td>
+              <td>{{ msg.failureCount }}</td>
+              <td><RecordError :text="msg.lastError" /></td>
+              <td>{{ formatTime(msg.createdAt) }}</td>
+              <td>{{ formatTime(msg.nextSendAt) }}</td>
+              <td>{{ formatTime(msg.sentAt) }}</td>
+              <td><router-link :to="returnTo(msg.executionId)">返回执行详情</router-link></td>
+            </tr>
+          </tbody>
+        </table>
+        <table v-else>
+          <thead><tr>
+            <th>执行编号</th><th>任务快照</th><th>原定触发时间</th><th>状态</th><th>当前尝试</th><th>下次重试时间</th><th>操作</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="row in executionRows" :key="row.executionId">
               <td class="record-id">{{ row.executionId }}</td>
               <td><strong>{{ row.jobName }}</strong><small>计划 #{{ row.jobId }}</small></td>
               <td>{{ formatTime(row.scheduledTime) }}</td>
-              <td><span :style="{ color: 'var(--' + (statuses[row.status]?.[1] || 'muted') + ')' }">● {{ statuses[row.status]?.[0] || '未知状态 ' + row.status }}</span></td>
+              <td><RecordStatus :code="row.status" /></td>
               <td>第 {{ row.currentAttempt }} 次</td>
               <td>{{ formatTime(row.nextRetryTime) }}</td>
+              <td>
+                <router-link :to="detail(row.executionId)">详情</router-link>
+                <router-link :to="messagesFor(row.executionId, row.currentAttempt, router.resolve(detail(row.executionId)).fullPath)">消息</router-link>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -93,6 +144,8 @@ function flip(step: number) {
         <el-button :disabled="lastPage" @click="flip(1)">下一页</el-button>
       </footer>
     </section>
+    <ExecutionDetail v-if="selectedId" :key="selectedId" :id="selectedId" :offline="offline"
+      @close="router.replace(detail(''))" />
   </div>
 </template>
 
@@ -100,6 +153,11 @@ function flip(step: number) {
 .record-page .panel-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
 .record-page .panel-head h2 { font-size:15px; margin:0 }
 .record-scroll { overflow:auto }
+.note { font-size:13px; margin:0; padding:12px 16px; line-height:1.7; color:var(--muted); border-top:1px solid var(--line) }
+a { color:var(--accent); margin-right:12px }
+@media(min-width:900px) {
+  th:last-child,td:last-child { position:sticky; right:0; background:var(--panel); box-shadow:-1px 0 var(--line) }
+}
 table { width:100%; border-collapse:collapse; font-size:13px; white-space:nowrap; font-variant-numeric:tabular-nums }
 th, td { text-align:left; padding:13px 15px; border-bottom:1px solid var(--line) }
 th { font-size:12px; font-weight:500; color:var(--muted); background:#8298b50d }

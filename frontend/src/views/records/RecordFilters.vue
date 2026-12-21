@@ -3,16 +3,19 @@ import { computed, ref, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { RotateCcw, Search } from 'lucide-vue-next'
 import { formatTime } from '@/utils/time'
-import { statuses, first, validId, values } from './records'
+import { statuses, messageStatuses, first, validId, values } from './records'
 
 const props = defineProps<{ kind: string }>()
 const route = useRoute()
 const router = useRouter()
+const messages = props.kind === 'messages'
 const fields = computed(() => [
-  ['jobId', '计划编号'], ['executionId', '执行编号'],
+  ...(messages ? [['messageId', '消息编号'], ['attemptNo', '尝试编号']] : [['jobId', '计划编号']]),
+  ['executionId', '执行编号'],
   ...['executorId', 'batchId'].filter(k => first(route.query, k)).map(k => [k, k === 'executorId' ? '执行器编号' : '批次编号'])
 ])
-const range = '原定触发'
+const range = messages ? '创建' : '原定触发'
+const stateLabel = messages ? '发布状态' : '执行状态'
 const filters = ref<Record<string, string>>({})
 const enabled = ref(false)
 const selected = ref<string[]>([])
@@ -36,7 +39,7 @@ function apply(reset = false) {
     for (const [name, label] of fields.value) {
       const value = filters.value[name]?.trim()
       if (!value) continue
-      if (['jobId', 'executionId'].includes(name) && !validId(value)) {
+      if (['jobId', 'executionId', 'messageId', 'attemptNo'].includes(name) && !validId(value)) {
         invalid.value = label + '须为正整数，最大为 9223372036854775807'
         form.value?.querySelector<HTMLInputElement>('input[name="' + name + '"]')?.focus()
         return
@@ -70,16 +73,16 @@ function apply(reset = false) {
     <label v-for="[name,label] in fields" :key="name">{{ label }}
       <el-input v-model="filters[name]" :name="name" :aria-label="label" placeholder="全部" clearable />
     </label>
-    <label>执行状态
-      <el-select v-model="selected" aria-label="执行状态" multiple collapse-tags collapse-tags-tooltip clearable placeholder="全部状态">
-        <el-option v-for="([text], code) in statuses" :key="code" :label="text" :value="code" />
+    <label>{{ stateLabel }}
+      <el-select v-model="selected" :aria-label="stateLabel" multiple collapse-tags collapse-tags-tooltip clearable placeholder="全部状态">
+        <el-option v-for="([text], code) in (messages ? messageStatuses : statuses)" :key="code" :label="text" :value="code" />
       </el-select>
     </label>
     <label v-for="(edge,key) in { from: '起始时间', to: '结束时间' }" :key="key" class="record-time">
       {{ range }}{{ edge }}{{ key === 'to' ? '（不含）' : '' }}
       <input v-model="filters[key]" :name="key" :aria-label="range + edge" type="datetime-local" step="1" />
     </label>
-    <el-checkbox v-model="enabled">包含压测数据</el-checkbox>
+    <el-checkbox v-if="!messages" v-model="enabled">包含压测数据</el-checkbox>
     <div class="toolbar">
       <el-button :icon="Search" type="primary" native-type="submit">查询</el-button>
       <el-button :icon="RotateCcw" @click="apply(true)">重置</el-button>

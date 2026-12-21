@@ -4,6 +4,7 @@ import axios, { AxiosError } from 'axios'
 import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Executions from '@/views/records/Executions.vue'
+import Messages from '@/views/records/Messages.vue'
 
 const original = axios.defaults.adapter
 enableAutoUnmount(afterEach)
@@ -31,6 +32,7 @@ async function visit(path: string, respond: (url: URL, method: string, body?: st
   }
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/executions', component: Executions },
+    { path: '/messages', component: Messages },
   ] })
   await router.push(path)
   const view = mount(RouterView, { attachTo: document.body, global: { plugins: [router, ElementPlus] } })
@@ -71,4 +73,27 @@ it('单计划历史用末项编号翻页，空页可回退且不猜测总数', a
   expect(view.text()).toContain('无匹配记录')
   await click('上一页')
   expect(view.text()).toContain('旧名称')
+})
+
+it('深链打开执行详情，按当前尝试定位消息，发布确认与领取结果独立显示', async () => {
+  const queued = { ...execution, executionId: '42', status: 'WAITING', currentAttempt: 2 }
+  const view = await visit('/executions?executionId=42', ({ pathname, searchParams: q }) => {
+    if (pathname === '/api/scheduler/executions/42') return { ...queued, attempts: [
+      { attemptNo: 1, claimedAt: '2026-12-20T16:01:00Z', finishedAt: '2026-12-20T16:02:00Z',
+        result: 'FAILED', errorMessage: '打印失败' }
+    ] }
+    if (pathname === '/api/messages') return page(q.get('executionId') === '42' && q.get('attemptNo') === '2'
+      ? [{ messageId: '702', executionId: '42', attemptNo: 2, status: 'SENT', failureCount: 0,
+          createdAt: '2026-12-20T16:02:01Z', sentAt: '2026-12-20T16:02:04Z' }] : [])
+    return page([queued])
+  })
+  expect(document.body.textContent).toContain('已领取 1 次')
+  expect(document.body.textContent).toContain('打印失败')
+  expect(document.body.textContent).toContain('已有消息，暂无领取记录')
+  await click('查看第 2 次消息')
+  expect(view.text()).toContain('702')
+  expect(view.text()).toContain('已确认发布')
+  expect(view.text()).not.toContain('执行成功')
+  await click('返回执行详情')
+  expect(document.body.textContent).toContain('打印失败')
 })
