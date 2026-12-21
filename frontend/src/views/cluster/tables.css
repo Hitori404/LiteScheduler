@@ -1,0 +1,7 @@
+.snapshot-table { overflow:auto; font-size:13px }
+.snapshot-table table { width:100%; border-collapse:collapse; white-space:nowrap }
+.snapshot-table :is(td,th) { padding:11px 12px; text-align:left; border-bottom:1px solid var(--line) }
+.snapshot-table th { background:#202530; color:#b7c3d4; font-size:12px; font-weight:500 }
+.snapshot-table tbody tr:hover { background:#6f9bf50c }
+.snapshot-table code { user-select:all }
+.snapshot-table p { text-align:center; color:var(--muted); padding:24px 0 }
