@@ -157,7 +157,7 @@ class BenchmarkTests {
     @Test
     void cleanupRequiresResolvedOccurrencesInTheSavedReportEvenWhenLiveDetailsAreNowClear() throws Exception {
         var id = java.util.UUID.randomUUID().toString();
-        var folder = java.nio.file.Files.createDirectories(state.resolve("litescheduler/reports"));
+        var folder = java.nio.file.Files.createDirectories(state.resolve("litescheduler-console/reports"));
         var file = folder.resolve(id + ".json");
         var path = "batches/" + id + "/details";
         when(batch.sample(id)).thenReturn(Map.of("cleanupAllowed", true, "cleaned", false));
