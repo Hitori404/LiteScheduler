@@ -52,7 +52,7 @@ function search() {
   const query = { keyword: keyword.trim() || undefined, jobId: jobId.trim() || undefined,
     enabled: enabled || undefined, batchId: batchId || undefined, includeBenchmarks: includeBenchmarks ? 'true' : undefined }
   if (router.resolve({query}).fullPath === route.fullPath) reload()
-  else void router.replace({query})
+  else void router.push({query})
 }
 
 function reset() {
@@ -64,7 +64,7 @@ function turn(delta: number) {
   const history = cursors.value.slice()
   if (delta < 0) history.pop()
   else if (data.value?.total === null) history.push(data.value.items.at(-1)!.jobId)
-  void router.replace({ query: { ...route.query, page: String(page.value + delta), cursors: history.join(',') || undefined } })
+  void router.push({ query: { ...route.query, page: String(page.value + delta), cursors: history.join(',') || undefined } })
 }
 
 function history(job: Job) {
@@ -105,7 +105,7 @@ async function copy(id: string) {
       已保存 #{{ saved.jobId }} · {{ saved.jobName }} · {{ saved.enabled ? '已启用 · 下次触发时间' : '已暂停 · 暂停前计划时间' }}
       {{ formatTime(saved.nextFireTime) }} · 版本 {{ saved.version }}
       <el-button link type="primary" @click="history(saved)">查看执行记录</el-button>
-      <el-button link type="primary" @click="router.replace({path:'/jobs',query:{jobId:saved.jobId,includeBenchmarks:saved.batchId?'true':undefined}})">按编号定位</el-button>
+      <el-button link type="primary" @click="router.push({path:'/jobs',query:{jobId:saved.jobId,includeBenchmarks:saved.batchId?'true':undefined}})">按编号定位</el-button>
     </el-alert>
     <section class="panel">
       <header class="panel-head">
