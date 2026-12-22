@@ -94,3 +94,33 @@ test('跨环境对比突出条件、业务启动缺测、未排空及异常编�
   await expect(drawer).toContainText('17@2026-12-21T08:00:00Z')
   await expect(drawer).toContainText('同秒突发')
 })
+
+test('待确认的投递禁止清理，确认明细范围后只清理本批一次并保留报告', async ({ page }) => {
+  await page.route('**/api/cluster', r => r.fulfill({ json: { writable: true, nodes: [], instances: [], shards: [] } }))
+  let blocked = true
+  const deleted: string[] = []
+  await page.route('**/api/reports?**', r => r.fulfill({ json: { items: [batch], page: 1, size: 20, total: 1 } }))
+  await page.route('**/api/reports/batch', r => r.fulfill({ json: {
+    ...batch, cleanupAllowed: !blocked && !deleted.length, cleaned: !!deleted.length,
+    cleanupReason: blocked ? '存在未处理投递' : null
+  } }))
+  await page.route('**/api/batches/*/details', r => {
+    deleted.push(r.request().method() + ' ' + new URL(r.request().url()).pathname)
+    return r.fulfill({ json: { batchId: 'batch', reportId: 'batch', cleaned: true } })
+  })
+  await page.goto('/#/benchmarks/reports?reportId=batch')
+  const clean = page.getByRole('button', { name: '清理测试数据' })
+  await expect(page.getByText('存在未处理投递')).toBeVisible()
+  await expect(clean).toBeDisabled()
+  blocked = false
+  await page.getByRole('button', { name: '刷新报告' }).click()
+  await clean.click()
+  const confirm = page.getByRole('dialog', { name: '确认清理明细' })
+  await expect(confirm).toContainText('批次 batch')
+  await expect(confirm).toContainText('计划 7、执行 13、尝试 14、消息 14')
+  await confirm.getByRole('button', { name: '确认清理' }).click()
+  await expect(page.getByRole('dialog').getByText('明细已清理')).toBeVisible()
+  await expect(clean).toHaveCount(0)
+  await expect(page.getByRole('dialog', { name: '报告详情' })).toContainText('17@2026-12-21T08:00:00Z')
+  expect(deleted).toEqual(['DELETE /api/batches/batch/details'])
+})

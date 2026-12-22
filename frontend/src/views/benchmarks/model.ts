@@ -62,6 +62,10 @@ export function metric(n?: number | null, unit = '') {
 }
 export interface Report extends Run {
   reportId: string
+  cleanupAllowed?: boolean
+  cleanupReason?: string
+  stopped?: boolean
+  counts?: { jobs: number, executions: number, attempts: number, messages: number }
 }
 export function target(run: Run) {
   return run.mode === 'isolated' ? '隔离环境' : run.mode === 'cluster' ? '当前集群' : '未知环境'
