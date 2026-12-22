@@ -1,5 +1,9 @@
 """用有明确结果的清单测试对账和延迟计算。"""
 
+import json
+import subprocess
+import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,6 +12,46 @@ from benchmark import Analyze, CheckWindow, SourceRevision
 
 class BenchmarkTests(unittest.TestCase):
     """检查单次压测的公开报告。"""
+
+    def test_StopDuringStartupOnlyReclaimsTheIsolatedProject(self):
+        """使用真实控制管道。模拟外部命令会读标准输入，不能让它们阻塞启动或吞掉停止请求。"""
+        launcher = r"""
+import json, runpy, subprocess, sys
+from pathlib import Path
+log = Path(sys.argv.pop(1))
+class Tools(subprocess.Popen):
+    def __init__(self, command, *args, **kwargs):
+        if command[0] in ("git", "docker"):
+            with log.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(command) + "\n")
+            stub = "import time; time.sleep(30)" if "up" in command else "import sys; sys.stdin.read(); print('test')"
+            command = [sys.executable, "-c", stub]
+        super().__init__(command, *args, **kwargs)
+subprocess.Popen = Tools
+runpy.run_path("benchmark.py", run_name="__main__")
+"""
+        with TemporaryDirectory() as folder:
+            log = Path(folder) / "commands.jsonl"
+            args = [sys.executable, "-u", "-c", launcher, str(log),
+                    "--events", "--no-build", "--output", str(Path(folder) / "results")]
+            with subprocess.Popen(args, cwd=Path(__file__).resolve().parent,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as run:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and run.poll() is None:
+                    if log.exists() and '"up"' in log.read_text(encoding="utf-8"):
+                        break
+                    time.sleep(0.05)
+                run.stdin.close()
+                run.wait(timeout=15)
+                output = run.stdout.read().decode("utf-8", errors="replace")
+            self.assertEqual(run.returncode, 0)
+            self.assertIn('EVENT {"phase": "STOPPED"}', output)
+            commands = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            up, down = [cmd for cmd in commands if cmd[:2] == ["docker", "compose"]]
+            self.assertIn("--no-build", up)
+            self.assertRegex(up[3], r"^litebench[0-9a-f]{12}$")
+            self.assertEqual(down[3], up[3])
+            self.assertEqual(down[-2:], ["down", "-v"])
 
     def test_ArchiveDoesNotUseEnclosingRepositoryRevision(self):
         """解压部署包没有 Git 元数据时，不应误记外层仓库的版本或中止测量。"""
