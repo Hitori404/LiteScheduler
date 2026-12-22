@@ -77,3 +77,51 @@ test('今日无结果时可查看最近执行，分片交接不重复计入有�
   await main.getByRole('button',{ name:'app-b' }).click()
   await expect(main.getByRole('row')).toHaveCount(9)
 })
+
+test('停机前核对 Leader 身份，取消不发送请求，仅剩的实例受保护', async ({ page }) => {
+  const snapshot = cluster()
+  const sent: unknown[] = []
+  await page.route('**/api/cluster', route => route.fulfill({ json:snapshot }))
+  await page.route('**/api/instances/app-a/actions', route => {
+    sent.push(route.request().postDataJSON())
+    snapshot.instances[0] = { ...snapshot.instances[0], containerState:'exited', ready:null, reachable:false, nodeId:null, allowedActions:['start'] }
+    snapshot.instances[1].allowedActions = []
+    return route.fulfill({ status:202, json:{ instance:'app-a', operation:'stopping' } })
+  })
+  await page.goto('/#/cluster/schedulers')
+  const a = page.getByRole('row', { name:/app-a/ })
+  const stop = a.getByRole('button', { name:'停止' })
+  await expect(stop).toBeEnabled()
+  await stop.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Leader')
+  await expect(dialog).toContainText('8')
+  await dialog.getByRole('button', { name:'取消' }).click()
+  await expect(dialog).toBeHidden()
+  expect(sent).toEqual([])
+  await stop.click()
+  await dialog.getByRole('button', { name:'确认停止' }).click()
+  await expect(a).toContainText('已停止')
+  await expect(page.getByRole('row', { name:/app-b/ }).getByRole('button', { name:'停止' })).toBeDisabled()
+  expect(sent).toEqual([{ action:'stop', nodeId:'node-0' }])
+})
+
+test('历史领取不代表实时在线，队列缺测时仍可定位数据库待发消息', async ({ page }) => {
+  await page.route('**/api/cluster', route => route.fulfill({ json:cluster() }))
+  await page.route('**/api/monitor/queue', route => route.fulfill({ json:{
+    sampledAt, queue:'execution', pending:23, claimed:1, readyMessages:null,
+    databaseAvailable:true, queueAvailable:false
+  } }))
+  await page.goto('/#/cluster/executors')
+  const main = page.getByRole('main')
+  const row = main.getByRole('row', { name:/previous/ })
+  await expect(row).toContainText('未采集')
+  await expect(row.getByRole('link')).toHaveAttribute('href', /executorId=previous/)
+  await page.goto('/#/monitor/queue')
+  await expect(main).toContainText('RabbitMQ 缺测')
+  await expect(main.getByRole('link', { name:/待发.*23/ })).toHaveAttribute('href', /status=PENDING/)
+  await page.route('**/api/monitor/queue', route => route.fulfill({ status:503, body:'' }))
+  await page.getByRole('button',{ name:'刷新数据' }).click()
+  await expect(main).toContainText('数据已过期')
+  await expect(main).toContainText('23')
+})
