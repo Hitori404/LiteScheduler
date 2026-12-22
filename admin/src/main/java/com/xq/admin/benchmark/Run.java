@@ -17,7 +17,7 @@ final class Run {
         parameters = (Map<String, Object>) checkpoint.get("parameters");
         cluster = true;
         state.putAll(checkpoint);
-        stopRequested = !Boolean.TRUE.equals(state.get("canStop"));
+        state.put("canStop", false);
         advance();
     }
 
@@ -63,8 +63,14 @@ final class Run {
         notifyAll();
     }
 
+    synchronized boolean takeStopRequest() {
+        boolean pending = stopRequested;
+        stopRequested = false;
+        return pending;
+    }
+
     synchronized void stop() {
-        if (!finished && !stopRequested) {
+        if (!finished && Boolean.TRUE.equals(state.get("canStop"))) {
             stopRequested = true;
             update("STOPPING", Map.of("canStop", false));
         }
