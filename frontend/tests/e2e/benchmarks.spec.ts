@@ -65,3 +65,32 @@ test('确认共享资源及暂停范围，等待批次剩余执行和独立报�
   await expect(page.getByText('对账失败', { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: '打开报告' })).toHaveAttribute('href', /reportId=batch/)
 })
+
+const isolated = {
+  reportId: 'first', runId: 'first', phase: 'COMPLETED', mode: 'isolated', ok: true,
+  parameters: { count: 5, seconds: 4, intervals: [100], rounds: 1 }, startP99: 128,
+  rounds: [{ shape: 'burst', nodes: 2, interval: 100, round: 1, ok: true }]
+}
+const batch = {
+  reportId: 'batch', runId: 'batch', batchId: 'batch', phase: 'COMPLETED', mode: 'cluster',
+  parameters: { count: 7, cronExpression: '* * * * * *' }, stopped: true, remaining: 0,
+  ok: false, startP99: null, drainMs: null, failed: 1, missing: ['17@2026-12-21T08:00:00Z'],
+  counts: { jobs: 7, executions: 13, attempts: 14, messages: 14 }
+}
+
+test('跨环境对比突出条件、业务启动缺测、未排空及异常编号', async ({ page }) => {
+  await page.route('**/api/reports?**', r => r.fulfill({ json: { items: [isolated, batch], page: 1, size: 20, total: 2 } }))
+  await page.route('**/api/reports/first', r => r.fulfill({ json: isolated }))
+  await page.route('**/api/reports/batch', r => r.fulfill({ json: batch }))
+  await page.goto('/#/benchmarks/reports')
+  await expect(page.getByLabel('选择 first')).toBeVisible()
+  await page.getByLabel('选择 first').check()
+  await page.getByLabel('选择 batch').check()
+  await page.getByRole('button', { name: '对比报告' }).click()
+  const drawer = page.getByRole('dialog')
+  await expect(drawer).toContainText('实验条件不同')
+  await expect(drawer.getByRole('row', { name: /业务启动延迟/ })).toContainText('128 ms未采集')
+  await expect(drawer).toContainText('未排空')
+  await expect(drawer).toContainText('17@2026-12-21T08:00:00Z')
+  await expect(drawer).toContainText('同秒突发')
+})
