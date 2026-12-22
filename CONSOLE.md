@@ -1,0 +1,58 @@
+# LiteScheduler 本机控制台
+
+在 Windows PowerShell 中从仓库根目录运行。准备 JDK 21、Node.js（推荐 24.15 或更高的 24.x）、npm、Docker Desktop 的 Linux 容器和支持 `!override` 的 Compose v2。隔离压测在 Windows 上使用 Python 3.13，先确认 `py -3.13 --version` 可用。首次构建需要下载依赖和镜像。
+
+## 启动与停机
+
+```powershell
+.\build.ps1
+.\start.ps1
+# 浏览器打开 http://localhost:8090
+.\stop.ps1
+```
+
+构建将前端打入独立的 Admin JAR，并生成调度镜像。缺少产物时启动脚本会构建。代码更新后用 `.\stop.ps1` 再运行 `.\start.ps1 -Rebuild`。启动时需要本机 8090、13306、8081 和 8082 端口，增加 C、D、E 时还需 8083 至 8085。Admin 免登录，能管理 Docker 实例，限可信本机使用，勿对外转发。启动失败可检查 `.litescheduler` 下的日志。
+
+**已有数据请先备份。** 默认项目 `litescheduler` 复用同名 Compose 卷。控制台叠加配置 `compose.console.yaml` 让 MySQL 监听本机回环地址，初始化时通过 `deploy/batches.sql` 增加批次、任务归属、投递记录表和登记、清理存储过程，创建只读管理账号并调整调度账号授权。该变更会保留在现有库中。请持续使用叠加配置，单用基础配置校验同一库可能报结构不匹配。计划、历史、队列和凭据保留在命名卷中，报告保存在 `.litescheduler/<项目名>/reports`。停机脚本关闭 Admin 和本项目容器，保留这些数据。勿删除卷或单独重置凭据。
+
+## 演示路径
+
+- 在「Cron 表达式配置」填入 `0 * * * * *`，带入新建任务，填写名称并保存。按上海时间核对下次整分钟。查看执行记录，从详情按尝试编号进入消息页。已确认发布仅表示消息系统已接收，执行结果看尝试详情。演示完暂停计划，已有执行仍可继续。写入超时先刷新核实。
+- 默认启动 A、B。节点页可启停预配置实例，观察 Leader、租约及 16 个分片交接。保留最后一个可用实例。重启会生成新的节点编号。
+- 隔离压测单独创建集群，仍会占用宿主机资源。超时至少比到期窗口多 2 秒。当前集群压测与普通任务共享资源，每批最多 500 个计划，建议小规模起步。结束后等待已生成的执行完成并核对报告。保存报告且投递等条件通过后才可手动清理本批明细，清理不可撤销，报告保留。缺测指标不能按零解读。
+
+## 开发与验证
+
+```powershell
+.\mvnw.cmd -f admin/pom.xml test
+Push-Location frontend
+npm.cmd ci
+npm.cmd test
+npx.cmd playwright install chromium
+npm.cmd run test:e2e
+npm.cmd run dev -- --port 5173 --strictPort
+# Ctrl+C 结束开发服务
+Pop-Location
+```
+
+开发服务将 HTTP 和 SSE 代理到已启动的本机 Admin，页面操作会修改当前数据。常规 Playwright 测试启动临时 Vite，默认跳过真实冒烟。也可用 `PLAYWRIGHT_CHROMIUM_PATH` 指定已安装的 Chromium 可执行文件。
+
+### 真实跨实例冒烟
+
+先确保上述端口空闲。专用项目 `litescheduler-it` 有独立的卷和报告目录，与演示项目占用相同端口，不能同时运行。在已安装 Chromium 的环境中执行以下命令。等待启动成功后再运行测试。
+
+```powershell
+.\start.ps1 -TestProject -Rebuild
+Push-Location frontend
+try {
+    $env:PLAYWRIGHT_BASE_URL = 'http://127.0.0.1:8090'
+    $env:LITESCHEDULER_LIVE = 'litescheduler-it'
+    npm.cmd run test:e2e -- live.spec.ts
+} finally {
+    Remove-Item Env:PLAYWRIGHT_BASE_URL, Env:LITESCHEDULER_LIVE
+    Pop-Location
+}
+.\stop.ps1 -TestProject
+```
+
+测试核对服务端项目标记和 A、B 身份，使用 Admin 托管的页面创建真实模拟任务。正常双实例下管理服务优先转发到 A。测试从 B 观察首次成功，最长等待 95 秒，再经浏览器核对尝试和消息。结束时按返回编号暂停该计划，保留记录。若测试异常中断，请核对 `AC05-` 开头的计划是否已暂停。

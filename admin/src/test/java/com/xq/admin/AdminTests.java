@@ -29,6 +29,7 @@ class AdminTests {
     void adminReadinessIsIndependentOfCluster(@Autowired MockMvc http) throws Exception {
         http.perform(get("/api/admin/ready").header("Host", "localhost:8090"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.ready").value(true));
+                .andExpect(jsonPath("$.ready").value(true))
+                .andExpect(jsonPath("$.testProject").value(false));
     }
 }
