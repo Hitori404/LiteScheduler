@@ -41,7 +41,7 @@ class BenchmarkApi {
 
     @PostConstruct
     void recover() {
-        if (!Files.isRegularFile(checkpoint)) return;
+        if (reports.project.isEmpty() || !Files.isRegularFile(checkpoint)) return;
         var run = new Run(reports.read(checkpoint));
         if (!Files.exists(reports.home.resolve("reports").resolve(run.id + ".json"))) {
             launch(run, false);
@@ -62,6 +62,7 @@ class BenchmarkApi {
     @PostMapping("/benchmarks")
     @ResponseStatus(ACCEPTED)
     synchronized Map<String, Object> start(@RequestBody JsonNode params) {
+        reports.requireProject();
         var run = new Run(validate(params), reports);
         for (var existing : runs.values()) {
             if (existing.cluster == run.cluster && !existing.finished) {
