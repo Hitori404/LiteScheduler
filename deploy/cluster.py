@@ -17,7 +17,9 @@ class Cancelled(Exception):
 
 def Command(args, **kwargs):
     """在项目根目录运行命令，返回 UTF-8 输出，任何非零状态都使本轮失败。"""
-    return subprocess.check_output(args, cwd=root, text=True, encoding="utf-8", timeout=600, **kwargs).strip()
+    # 控制管道只供压测脚本使用，工具进程不得继承或读取它。
+    return subprocess.check_output(args, cwd=root, stdin=subprocess.DEVNULL,
+                                   text=True, encoding="utf-8", timeout=600, **kwargs).strip()
 
 
 class Cluster:
@@ -42,12 +44,13 @@ class Cluster:
         cmd = ["docker", "compose", "-p", self.name, "-f", "compose.yaml", *args]
         if self.stop is None or args[0] != "up":
             return Command(cmd, env=self.env)
-        with subprocess.Popen(cmd, cwd=root, env=self.env) as process:
+        with subprocess.Popen(cmd, cwd=root, env=self.env, stdin=subprocess.DEVNULL) as process:
             while process.poll() is None:
                 if self.stop.wait(0.25):
                     # The Compose CLI is a Docker child process on Windows.
                     if os.name == "nt":
-                        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], timeout=10)
+                        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                       stdin=subprocess.DEVNULL, timeout=10)
                     else:
                         process.terminate()
                     raise Cancelled()
