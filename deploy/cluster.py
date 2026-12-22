@@ -11,6 +11,10 @@ from smoke import Api
 root = Path(__file__).resolve().parents[1]
 
 
+class Cancelled(Exception):
+    """主机请求结束本次独立实验。"""
+
+
 def Command(args, **kwargs):
     """在项目根目录运行命令，返回 UTF-8 输出，任何非零状态都使本轮失败。"""
     return subprocess.check_output(args, cwd=root, text=True, encoding="utf-8", timeout=600, **kwargs).strip()
@@ -19,9 +23,11 @@ def Command(args, **kwargs):
 class Cluster:
     """每组实例使用新项目、独立卷、隔离虚拟主机和一条独立 MySQL 采样连接。"""
 
-    def __init__(self, nodes, delay, basePort):
+    def __init__(self, nodes, delay, basePort, stop=None, no_build=False):
         """设置实例数、分发间隔和两个本机 API 端口，项目名由本次运行生成。"""
         self.nodes = nodes
+        self.stop = stop
+        self.no_build = no_build
         self.port = basePort
         self.name = "litebench" + uuid.uuid4().hex[:12]
         self.env = dict(os.environ, LITE_DB="lite_bench", LITE_VHOST="lite-bench",
@@ -33,13 +39,33 @@ class Cluster:
 
     def Compose(self, *args):
         """只在本对象创建的项目中运行指定子命令。"""
-        return Command(["docker", "compose", "-p", self.name, *args], env=self.env)
+        cmd = ["docker", "compose", "-p", self.name, "-f", "compose.yaml", *args]
+        if self.stop is None or args[0] != "up":
+            return Command(cmd, env=self.env)
+        with subprocess.Popen(cmd, cwd=root, env=self.env) as process:
+            while process.poll() is None:
+                if self.stop.wait(0.25):
+                    # The Compose CLI is a Docker child process on Windows.
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], timeout=10)
+                    else:
+                        process.terminate()
+                    raise Cancelled()
+            if process.returncode:
+                raise RuntimeError("隔离环境启动失败")
+
+    def CheckStop(self):
+        if self.stop is not None and self.stop.is_set():
+            raise Cancelled()
 
     def Start(self):
         """等待依赖、应用健康和均衡分配，再打开可重复采样的连接。"""
         print("Starting", self.name, self.nodes, flush=True)
         self.apps.clear()
-        self.Compose("up", "-d", "--wait", "--wait-timeout", "150", *self.services)
+        self.CheckStop()
+        build = ["--no-build"] if self.no_build else []
+        self.Compose("up", "-d", "--wait", "--wait-timeout", "150", *build, *self.services)
+        self.CheckStop()
         mysql = self.Compose("ps", "-q", "mysql")
         self.connection = subprocess.Popen(
             ["docker", "exec", "-i", mysql, "bash", "-ec",
@@ -64,6 +90,7 @@ class Cluster:
 
     def Query(self, sql):
         """通过独立连接执行一段内部 SQL，读到结束标记后返回每行文本。"""
+        self.CheckStop()
         process = self.connection
         process.stdin.write(sql.strip().rstrip(";") + ";\nSELECT 'LITE_QUERY_END';\n")
         process.stdin.flush()
@@ -93,5 +120,7 @@ class Cluster:
 
     def Close(self):
         """关闭采样连接并仅清理本对象创建的临时项目和卷。"""
-        self.Disconnect()
-        self.Compose("down", "-v")
+        try:
+            self.Disconnect()
+        finally:
+            self.Compose("down", "-v")

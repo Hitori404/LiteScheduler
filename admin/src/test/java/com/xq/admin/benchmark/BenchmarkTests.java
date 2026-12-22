@@ -1,0 +1,154 @@
+package com.xq.admin.benchmark;
+
+import com.xq.admin.batch.ClusterBatch;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+import java.net.Socket;
+import java.nio.file.Path;
+import java.util.Map;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.*;
+import static org.awaitility.Awaitility.await;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = "spring.datasource.url=jdbc:h2:mem:benchmarks")
+class BenchmarkTests {
+    @TempDir static Path state;
+    @LocalServerPort int port;
+    @MockitoBean ClusterBatch batch;
+    final ObjectMapper json = new ObjectMapper();
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("console.benchmark-script", () -> state.resolve("controlled.py").toString());
+        registry.add("console.state", () -> state.toString());
+    }
+
+    // Use HTTP/1.0 for a close-delimited body with the production Host filter on a random test port.
+    String http(String method, String path, String body, int status) throws Exception {
+        try (var socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(8000);
+            var headers = method + " /api/" + path + " HTTP/1.0\r\nHost: localhost:8090\r\n"
+                    + "Content-Type: application/json\r\nContent-Length: " + body.getBytes(UTF_8).length + "\r\n\r\n";
+            socket.getOutputStream().write((headers + body).getBytes(UTF_8));
+            var response = new String(socket.getInputStream().readAllBytes(), UTF_8);
+            assertThat(response.split("\r\n")[0]).contains(" " + status + " ");
+            return response.split("\r\n\r\n", 2)[1];
+        }
+    }
+
+    @Test
+    void rejectsUnboundedOrForeignArgumentsBeforeLaunching() throws Exception {
+        String isolated = """
+                {"mode":"isolated","count":1,"seconds":2,"rounds":1,"intervals":[100],"timeout":5}
+                """;
+        for (String invalid : new String[]{
+                isolated.replace("5}", "3}"), isolated.replace("[100]", "[]"),
+                isolated.replace("[100]", "[0]"), isolated.replace("[100]", "[\"--port\"]"),
+                isolated.replace("5}", "5,\"output\":\"override\"}"), isolated.replace("2,", "2.1,"),
+                "{\"mode\":\"cluster\",\"count\":501,\"cronExpression\":\"* * * * * *\"}",
+                "{\"mode\":\"cluster\",\"count\":2,\"cronExpression\":\"0 0 0 31 2 *\"}"}) {
+            http("POST", "benchmarks", invalid, 400);
+        }
+    }
+
+    JsonNode get(String path) throws Exception {
+        return json.readTree(http("GET", path, "", 200));
+    }
+
+    @Test
+    void keepsTrackingUntilStoppedAndSettledThenPersistsTheFailedReconciliation() throws Exception {
+        String body = """
+                {"mode":"cluster","count":2,"cronExpression":"* * * * * *"}
+                """;
+        var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+        var settled = new java.util.concurrent.atomic.AtomicBoolean();
+        Map<String, Object> running = Map.of("registered", 2, "stopped", false, "backlog", 3);
+        Map<String, Object> draining = Map.of("remaining", 1, "stopped", true);
+        Map<String, Object> done = Map.of("remaining", 0, "stopped", true, "ok", false, "failed", 1,
+                "cleanupAllowed", false, "cleanupReason", "未消费");
+        when(batch.start(anyString(), eq(2), anyString())).thenReturn(running);
+        when(batch.sample(anyString())).thenAnswer(call -> settled.get() ? done : stopped.get() ? draining : running);
+        when(batch.stop(anyString())).thenAnswer(call -> { stopped.set(true); return draining; });
+        var run = json.readTree(http("POST", "benchmarks", body, 202));
+        String id = run.path("runId").asString();
+        assertThat(run.path("batchId").asString()).isEqualTo(id);
+        String path = "benchmarks/" + id;
+        await().until(() -> get(path).path("registered").asInt() == 2);
+        http("POST", "benchmarks", body, 409);
+        http("POST", path + "/stop", "", 202);
+        http("POST", path + "/stop", "", 202);
+        await().until(() -> get(path).path("phase").asString().equals("DRAINING"));
+        assertThat(get(path).path("remaining").asInt()).isOne();
+        http("DELETE", "batches/" + id + "/details", "", 409);
+        settled.set(true);
+        var events = http("GET", path + "/events", "", 200);
+        assertThat(events).contains("data:", id, "COMPLETED");
+        var report = get("reports/" + id);
+        assertThat(report.path("ok").asBoolean()).isFalse();
+        assertThat(report.path("peakBacklog").asInt()).isEqualTo(3);
+        assertThat(report.path("failed").asInt()).isOne();
+        assertThat(get("reports?mode=cluster&ok=false").path("total").asInt()).isOne();
+        http("DELETE", "batches/" + id + "/details", "", 409);
+        verify(batch, never()).clean(anyString(), anyString());
+    }
+
+    @Test
+    void stopWaitsForScriptCleanupAndKeepsOnlyFormalResults() throws Exception {
+        java.nio.file.Files.writeString(state.resolve("controlled.py"), """
+                import os, sys, json
+                assert '--no-build' in sys.argv and os.environ['LITE_IMAGE'].endswith(':console')
+                assert 'CONSOLE_TOKEN' not in os.environ and 'SPRING_DATASOURCE_PASSWORD' not in os.environ
+                for phase in ('WARMUP', 'RUNNING'):
+                    print('EVENT ' + json.dumps(dict(phase=phase, round=1, nodes=1, interval=100, shape='burst',
+                          due=1, scheduled=1, sent=1, completed=1, peakBacklog=1, ok=True, finalRound=True)), flush=True)
+                sys.stdin.read(1)
+                print('EVENT {"phase":"STOPPED"}')
+                """);
+        String body = """
+                {"mode":"isolated","count":1,"seconds":2,"rounds":1,"intervals":[100],"timeout":5}
+                """;
+        var run = json.readTree(http("POST", "benchmarks", body, 202));
+        String id = run.path("runId").asString();
+        String path = "benchmarks/" + id;
+        await().until(() -> "RUNNING".equals(get(path).path("phase").asString()));
+        assertThat(get("benchmarks?mode=isolated").path("runId").asString()).isEqualTo(id);
+        http("POST", path + "/stop", "", 202);
+        assertThat(http("GET", path + "/events", "", 200)).contains("STOPPED");
+        var report = get("reports/" + id);
+        assertThat(report.path("ok").asBoolean()).isFalse();
+        assertThat(report.path("rounds").size()).isOne();
+        http("DELETE", "batches/" + id + "/details", "", 409);
+    }
+
+    @Test
+    void resumesAnActiveClusterRunDespiteAnOfflineDatabase() throws Exception {
+        String id = java.util.UUID.randomUUID().toString();
+        Path home = java.nio.file.Files.createTempDirectory(state, "restart");
+        Path project = java.nio.file.Files.createDirectories(home.resolve("litescheduler"));
+        java.nio.file.Files.writeString(project.resolve("active.json"), """
+                {"runId":"%s","batchId":"%s","mode":"cluster","phase":"RUNNING","canStop":true,
+                 "startedAt":"2026-12-20T00:00:00Z","sequence":15,"registered":4,
+                 "parameters":{"mode":"cluster","count":4,"cronExpression":"* * * * * *"}}
+                """.formatted(id, id));
+        try (var restarted = new org.springframework.boot.builder.SpringApplicationBuilder(com.xq.admin.AdminApplication.class)
+                .run("--server.port=0", "--console.state=" + home, "--console.project=litescheduler",
+                        "--spring.datasource.url=jdbc:h2:mem:restart")) {
+            port = Integer.parseInt(restarted.getEnvironment().getProperty("local.server.port"));
+            var run = get("benchmarks?mode=cluster");
+            assertThat(run.path("runId").asString()).isEqualTo(id);
+            assertThat(run.path("registered").asInt()).isEqualTo(4);
+            assertThat(run.path("sequence").asInt()).isGreaterThan(15);
+        }
+    }
+}
