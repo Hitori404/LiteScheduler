@@ -11,6 +11,7 @@ export interface Metrics {
   backlog?: number
   registered?: number
   failed?: number
+  cancelled?: number
   remaining?: number
   completedPerSecond?: number
   peakBacklog?: number
@@ -28,7 +29,15 @@ export interface Metrics {
   scheduleP99?: number
   confirmP99?: number
 }
+export interface ClusterSample {
+  sampledAt: string
+  nodes: number
+  shardsByNode: Record<string, number>
+  backlog: number
+  completedPerSecond: number
+}
 export interface Run extends Metrics {
+  clusterSamples?: ClusterSample[]
   runId: string
   batchId?: string
   mode: Mode
@@ -76,7 +85,7 @@ export function outcome(run: Run) {
   return run.phase === 'COMPLETED' && run.ok ? '对账通过' : '结果未知'
 }
 export function drain(m: Metrics) {
-  if (m.failed || m.remaining || m.missing?.length || m.unfinished?.length ||
+  if (m.failed || m.cancelled || m.remaining || m.missing?.length || m.unfinished?.length ||
       m.completed != null && m.completed < (m.expected ?? m.due ?? 0)) return '未排空'
   return metric(m.drainMs, ' ms')
 }

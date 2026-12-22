@@ -42,7 +42,11 @@ test('隔离实验校验窗口和间隔，断线后按编号恢复，忽略乱�
 })
 
 test('确认共享资源及暂停范围，等待批次剩余执行和独立报告', async ({ page }) => {
-  const run = { runId: 'batch', batchId: 'batch', mode: 'cluster', phase: 'RUNNING', sequence: 1, canStop: true, registered: 40 }
+  const clusterSamples = [
+    { sampledAt: '2026-12-21T08:00:00Z', nodes: 1, shardsByNode: { a: 16 }, backlog: 12, completedPerSecond: 1.5 },
+    { sampledAt: '2026-12-21T08:00:09Z', nodes: 2, shardsByNode: { a: 8, b: 8 }, backlog: 9, completedPerSecond: 2.5 }
+  ]
+  const run = { runId: 'batch', batchId: 'batch', mode: 'cluster', phase: 'RUNNING', sequence: 1, canStop: true, registered: 40, clusterSamples, cancelled: 3 }
   const report = { ...run, phase: 'COMPLETED', sequence: 3, canStop: false, reportId: 'batch', ok: false, failed: 1, remaining: 0 }
   let stopped = false
   await page.route('**/api/cluster', r => r.fulfill({ json: { writable: true, instances: [], nodes: [], shards: [] } }))
@@ -59,11 +63,19 @@ test('确认共享资源及暂停范围，等待批次剩余执行和独立报�
   await expect(page.getByRole('dialog')).toContainText('与普通任务共享资源')
   await page.getByRole('button', { name: '确认启动' }).click()
   await expect(page.getByRole('link', { name: '查看分片' })).toHaveAttribute('href', /runId=batch/)
+  await expect(page.getByRole('row', { name: /16:00:00.*a × 16.*12.*1.5/ })).toBeVisible()
+  await expect(page.getByRole('row', { name: /16:00:09.*b × 8.*9.*2.5/ })).toBeVisible()
   await page.getByRole('button', { name: '结束批次' }).click()
   await expect(page.getByRole('dialog')).toContainText('仅暂停')
   await page.getByRole('button', { name: '确认结束' }).click()
   await expect(page.getByText('对账失败', { exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: '打开报告' })).toHaveAttribute('href', /reportId=batch/)
+  await page.route('**/api/reports?**', r => r.fulfill({ json: { items: [report], page: 1, total: 1, size: 20 } }))
+  await page.getByRole('link', { name: '打开报告' }).click()
+  const details = page.getByRole('dialog')
+  await expect(details.getByRole('row', { name: /^实例数/ })).toContainText('1 → 2')
+  await expect(details.getByRole('row', { name: /已取消/ })).toContainText('3')
+  await expect(details.getByRole('row', { name: /16:00:09.*b × 8.*9.*2.5/ })).toBeVisible()
 })
 
 const isolated = {

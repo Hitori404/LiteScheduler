@@ -9,6 +9,7 @@ import { errorText, write, ApiError } from '@/api/http'
 import { formatTime } from '@/utils/time'
 import { type Mode, type Run, phases, finished, workload, metric } from './model'
 import Rounds from './Rounds.vue'
+import ClusterSamples from './ClusterSamples.vue'
 import { useRun } from './useRun'
 
 const { mode } = defineProps<{ mode: Mode }>()
@@ -162,7 +163,7 @@ async function stop() {
         </div>
         <p v-else>{{ workload(run) }}</p>
         <div class="stats">
-          <div v-for="(value, label) in cluster ? { 已登记: run.registered, 已到期: run.due, 成功: run.completed, 最终失败: run.failed, 未结束: run.remaining, 每秒完成: run.completedPerSecond, 到期积压: run.backlog } : { 已到期: run.due, 已调度: run.scheduled, 已确认发布: run.sent, 成功: run.completed, 到期积压: run.backlog }" :key="label">
+          <div v-for="(value, label) in cluster ? { 已登记: run.registered, 已到期: run.due, 成功: run.completed, 最终失败: run.failed, 已取消: run.cancelled, 未结束: run.remaining, 每秒完成: run.completedPerSecond, 到期积压: run.backlog } : { 已到期: run.due, 已调度: run.scheduled, 已确认发布: run.sent, 成功: run.completed, 到期积压: run.backlog }" :key="label">
             <span class="muted">{{ label }}</span><strong>{{ metric(value) }}</strong>
           </div>
         </div>
@@ -182,6 +183,7 @@ async function stop() {
         </el-button>
       </template>
     </section>
+    <ClusterSamples v-if="cluster" :samples="run?.clusterSamples" />
     <Rounds :rounds="report.data.value?.rounds ?? run?.rounds" />
   </div>
 </template>

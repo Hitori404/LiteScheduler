@@ -32,9 +32,11 @@ public class ClusterBatch {
     private final ObjectProvider<ReportEvidence> evidence;
     private final ObjectMapper json;
     private final String token;
+    private final int leaseSeconds;
 
     public ClusterBatch(SchedulerGateway gateway, JdbcClient jdbc, PlatformTransactionManager transactions,
-                        ObjectProvider<ReportEvidence> evidence, ObjectMapper json, @Value("${console.token:}") String token) {
+                        ObjectProvider<ReportEvidence> evidence, ObjectMapper json, @Value("${console.token:}") String token,
+                        @Value("${litescheduler.cluster.lease-seconds:12}") int leaseSeconds) {
         this.gateway = gateway;
         this.jdbc = jdbc;
         this.snapshot = new TransactionTemplate(transactions);
@@ -42,6 +44,7 @@ public class ClusterBatch {
         this.evidence = evidence;
         this.json = json;
         this.token = token;
+        this.leaseSeconds = leaseSeconds;
     }
 
     public Map<String, Object> start(String id, int count, String cronExpression) {
@@ -57,6 +60,10 @@ public class ClusterBatch {
     public Map<String, Object> clean(String id, String reportId) {
         if (!id.equals(reportId) || !saved(id)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "未核实本批次的持久化报告");
+        }
+        var current = sample(id);
+        if (!Boolean.TRUE.equals(current.get("cleaned")) && !Boolean.TRUE.equals(current.get("cleanupAllowed"))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, (String) current.get("cleanupReason"));
         }
         var result = gateway.call("DELETE", path(id) + "/details",
                 Map.of("reportId", reportId, "receipt", receipt(id)));
@@ -106,6 +113,18 @@ public class ClusterBatch {
             return result;
         }
 
+        Map<String, Long> shards = new LinkedHashMap<>();
+        jdbc.sql("""
+                SELECT n.node_id, COUNT(s.shard_id)
+                FROM scheduler_node n LEFT JOIN scheduler_shard s
+                  ON s.owner_id = n.node_id AND s.lease_until > ? AND s.handing_over = FALSE
+                WHERE n.heartbeat_at > ? GROUP BY n.node_id ORDER BY n.node_id
+                """).params(batch.sampledAt(), batch.sampledAt().minusSeconds(leaseSeconds))
+                .query((rs, row) -> Map.entry(rs.getString(1), rs.getLong(2)))
+                .list().forEach(entry -> shards.put(entry.getKey(), entry.getValue()));
+        result.put("sampledAt", batch.sampledAt().toInstant(ZoneOffset.UTC).toString());
+        result.put("nodes", shards.size());
+        result.put("shardsByNode", shards);
         var jobs = jdbc.sql("""
                 SELECT b.job_id, j.enabled FROM benchmark_job b LEFT JOIN scheduler_job j USING(job_id)
                 WHERE b.batch_id = ? ORDER BY b.job_id
@@ -142,12 +161,20 @@ public class ClusterBatch {
         if (!known) blocker = "批次计划归属不清";
         else if (batch.stoppedAt() == null || jobs.stream().anyMatch(Job::enabled)) blocker = "仍有启用计划";
         else if (remaining > 0 || attempts.active() > 0) blocker = "仍有执行或尝试未结束";
+        else if (!occurrencesResolved(result)) blocker = "仍有缺失、重复或计划外执行未核清";
         else if (messages.total() != executions.stream().mapToLong(Execution::currentAttempt).sum()) blocker = "消息记录不全";
         else if (messages.pending() > 0) blocker = "仍有待发布消息或无法确认所有投递已消费";
-        else if (!saved(id)) blocker = "尚未核实已保存的报告";
+        else if (!saved(id)) blocker = "尚未核实已保存的报告或报告中仍有未核清的执行";
         result.put("cleanupAllowed", blocker == null);
         result.put("cleanupReason", blocker);
         return result;
+    }
+
+    public static boolean occurrencesResolved(Map<String, Object> report) {
+        return report.get("missingCount") instanceof Number count && count.longValue() == 0
+                && List.of().equals(report.get("missing"))
+                && List.of().equals(report.get("duplicates"))
+                && List.of().equals(report.get("unexpected"));
     }
 
     private long reconcile(Batch batch, List<Job> jobs, List<Execution> executions, boolean known,
@@ -163,7 +190,7 @@ public class ClusterBatch {
             fire = cron.next(fire);
         }
 
-        long completed = 0, failed = 0, remaining = 0;
+        long completed = 0, failed = 0, cancelled = 0, remaining = 0;
         LocalDateTime lastFinished = null;
         List<String> duplicates = new ArrayList<>();
         List<String> unexpected = new ArrayList<>();
@@ -178,7 +205,8 @@ public class ClusterBatch {
                         lastFinished = execution.finishedAt();
                     }
                 }
-                case "FAILED", "CANCELLED" -> failed++;
+                case "FAILED" -> failed++;
+                case "CANCELLED" -> cancelled++;
                 default -> remaining++;
             }
         }
@@ -196,13 +224,14 @@ public class ClusterBatch {
         }
         long total = (long) due.size() * batch.registered();
         boolean ok = known && total == completed && missingCount == 0 && duplicates.isEmpty()
-                && unexpected.isEmpty() && remaining == 0 && failed == 0;
+                && unexpected.isEmpty() && remaining == 0 && failed == 0 && cancelled == 0;
         LocalDateTime end = batch.stoppedAt() == null || remaining > 0 ? batch.sampledAt() : cutoff;
         if (lastFinished != null && lastFinished.isAfter(end)) end = lastFinished;
         result.put("due", total);
         result.put("backlog", total - completed);
         result.put("completed", completed);
         result.put("failed", failed);
+        result.put("cancelled", cancelled);
         result.put("remaining", remaining);
         result.put("missing", missing);
         result.put("missingCount", missingCount);

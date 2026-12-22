@@ -73,10 +73,14 @@ class BenchmarkTests {
                 """;
         var stopped = new java.util.concurrent.atomic.AtomicBoolean();
         var settled = new java.util.concurrent.atomic.AtomicBoolean();
-        Map<String, Object> running = Map.of("registered", 2, "stopped", false, "backlog", 3);
+        Map<String, Object> running = Map.of("registered", 2, "stopped", false, "backlog", 3,
+                "nodes", 1, "shardsByNode", Map.of("a", 16), "completedPerSecond", 0.5,
+                "sampledAt", "2026-01-01T00:00:00Z");
         Map<String, Object> draining = Map.of("remaining", 1, "stopped", true);
         Map<String, Object> done = Map.of("remaining", 0, "stopped", true, "ok", false, "failed", 1,
-                "cleanupAllowed", false, "cleanupReason", "未消费");
+                "cleanupAllowed", false, "backlog", 1, "nodes", 2,
+                "shardsByNode", Map.of("a", 8, "b", 8), "completedPerSecond", 1.25,
+                "sampledAt", "2026-01-01T00:00:10Z");
         when(batch.start(anyString(), eq(2), anyString())).thenReturn(running);
         when(batch.sample(anyString())).thenAnswer(call -> settled.get() ? done : stopped.get() ? draining : running);
         when(batch.stop(anyString())).thenAnswer(call -> { stopped.set(true); return draining; });
@@ -97,10 +101,45 @@ class BenchmarkTests {
         var report = get("reports/" + id);
         assertThat(report.path("ok").asBoolean()).isFalse();
         assertThat(report.path("peakBacklog").asInt()).isEqualTo(3);
+        var samples = report.path("clusterSamples");
+        assertThat(samples.size()).isGreaterThanOrEqualTo(2);
+        assertThat(samples.get(0).path("shardsByNode").path("a").asInt()).isEqualTo(16);
+        assertThat(samples.get(0).path("backlog").asInt()).isEqualTo(3);
+        var last = samples.get(samples.size() - 1);
+        assertThat(last.path("nodes").asInt()).isEqualTo(2);
+        assertThat(last.path("shardsByNode").path("b").asInt()).isEqualTo(8);
+        assertThat(last.path("completedPerSecond").asDouble()).isEqualTo(1.25);
+        assertThat(last.path("sampledAt").asString()).isEqualTo("2026-01-01T00:00:10Z");
         assertThat(report.path("failed").asInt()).isOne();
         assertThat(get("reports?mode=cluster&ok=false").path("total").asInt()).isOne();
         http("DELETE", "batches/" + id + "/details", "", 409);
         verify(batch, never()).clean(anyString(), anyString());
+    }
+
+    @Test
+    void cleanupRequiresResolvedOccurrencesInTheSavedReportEvenWhenLiveDetailsAreNowClear() throws Exception {
+        var id = java.util.UUID.randomUUID().toString();
+        var folder = java.nio.file.Files.createDirectories(state.resolve("litescheduler/reports"));
+        var file = folder.resolve(id + ".json");
+        var path = "batches/" + id + "/details";
+        when(batch.sample(id)).thenReturn(Map.of("cleanupAllowed", true, "cleaned", false));
+        when(batch.clean(id, id)).thenReturn(Map.of("cleaned", true));
+        var report = """
+                {"runId":"%1$s","batchId":"%1$s","reportId":"%1$s","mode":"cluster","phase":"COMPLETED",
+                 "finishedAt":"2026-01-01T00:00:00Z","ok":false,"stopped":true,"remaining":0,"failed":1,
+                 "missingCount":0,"missing":[],"duplicates":[],"unexpected":[]}
+                """.formatted(id);
+        try {
+            for (var key : java.util.List.of("missing", "duplicates", "unexpected")) {
+                java.nio.file.Files.writeString(file, report.replace("\"" + key + "\":[]",
+                        "\"" + key + "\":[\"7@2026-01-01T00:00:00Z\"]"));
+                http("DELETE", path, "", 409);
+            }
+            java.nio.file.Files.writeString(file, report);
+            http("DELETE", path, "", 200);
+        } finally {
+            java.nio.file.Files.deleteIfExists(file);
+        }
     }
 
     @Test

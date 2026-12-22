@@ -6,6 +6,7 @@ import { formatTime } from '@/utils/time'
 import { outcome, drain, anomalies, target, metric, type Report } from './model'
 import Cleanup from './Cleanup.vue'
 import Rounds from './Rounds.vue'
+import ClusterSamples from './ClusterSamples.vue'
 
 const emit = defineEmits<{ refresh: [] }>()
 const props = defineProps<{ ids: string[] }>()
@@ -20,6 +21,7 @@ function summary(r: Report) {
   const rounds = r.rounds || []
   const shapes = [...new Set(rounds.map(m => m.shape === 'burst' ? '同秒突发' : m.shape === 'uniform' ? '均匀到期' : m.shape))]
   const nodes = [...new Set(rounds.map(m => m.nodes).filter(Boolean))].sort()
+  const counts = r.clusterSamples?.map(sample => sample.nodes).filter((n, i, all) => !i || n !== all[i - 1])
   const incomplete = r.mode === 'isolated' && r.phase !== 'COMPLETED'
   return {
     报告编号: r.reportId,
@@ -27,7 +29,7 @@ function summary(r: Report) {
     目标环境: target(r),
     运行环境: Object.entries(r.environment || {}).map(([key, value]) => key + ' · ' + value).join('  /  ') || '—',
     任务数: metric(p?.count),
-    实例数: nodes.join(' / ') || '未采集',
+    实例数: r.mode === 'cluster' ? counts?.join(' → ') || metric(r.nodes) : nodes.join(' / ') || '未采集',
     负载形态: p?.cronExpression || shapes.join(' / ') || '—',
     到期窗口: p?.seconds && p.seconds + ' 秒',
     正式轮数: p?.rounds,
@@ -41,6 +43,7 @@ function summary(r: Report) {
     峰值积压: incomplete ? '—' : metric(r.peakBacklog),
     排空耗时: incomplete ? '—' : drain(r),
     最终失败: metric(r.failed),
+    已取消: metric(r.cancelled),
     缺失执行: metric(r.missingCount ?? r.missing?.length),
     重复执行: metric(r.duplicates?.length),
     异常编号: anomalies(r) || '—',
@@ -80,7 +83,8 @@ const differs = computed(() => rows.value.some(r => r.different && ['目标环�
         </table>
       </div>
       <template v-for="(r, i) in data" :key="r.reportId">
-        <h3 v-if="r.rounds?.length">报告 {{ i + 1 }} · <code>{{ r.reportId }}</code></h3>
+        <h3 v-if="r.rounds?.length || r.clusterSamples?.length">报告 {{ i + 1 }} · <code>{{ r.reportId }}</code></h3>
+        <ClusterSamples :samples="r.clusterSamples" />
         <Rounds :rounds="r.rounds" />
       </template>
     </template>
