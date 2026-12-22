@@ -2,6 +2,10 @@ package com.xq.admin.benchmark;
 
 import com.xq.admin.batch.ClusterBatch;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -64,6 +68,40 @@ class BenchmarkTests {
 
     JsonNode get(String path) throws Exception {
         return json.readTree(http("GET", path, "", 200));
+    }
+
+    private static final String CLUSTER = """
+            {"mode":"cluster","count":2,"cronExpression":"* * * * * *"}
+            """;
+
+    @ParameterizedTest
+    @EnumSource(value = HttpStatus.class, names = {"CONFLICT", "BAD_GATEWAY"})
+    void failedStopNeedsFreshSampleAndAnotherExplicitRequest(HttpStatus status) throws Exception {
+        Map<String, Object> running = Map.of("registered", 2, "stopped", false);
+        var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        when(batch.start(anyString(), eq(2), anyString())).thenReturn(running);
+        when(batch.sample(anyString())).thenAnswer(call -> {
+            if (stopped.get()) reads.incrementAndGet();
+            return running;
+        });
+        when(batch.stop(anyString())).thenAnswer(call -> {
+            stopped.set(true);
+            throw new ResponseStatusException(status, "停止请求异常");
+        }).thenReturn(Map.of("stopped", true, "remaining", 0, "ok", true));
+        String id = json.readTree(http("POST", "benchmarks", CLUSTER, 202)).path("runId").asString();
+        String path = "benchmarks/" + id;
+        await().until(() -> "RUNNING".equals(get(path).path("phase").asString()));
+        http("POST", path + "/stop", "", 202);
+        await().until(() -> stopped.get() && get(path).path("error").isString());
+        assertThat(get(path).path("canStop").asBoolean()).isFalse();
+        await().until(() -> reads.get() >= 1);
+        await().until(() -> get(path).path("canStop").asBoolean());
+        assertThat(get(path).path("error").asString()).contains("停止请求异常");
+        verify(batch).stop(id);
+        http("POST", path + "/stop", "", 202);
+        await().until(() -> "COMPLETED".equals(get(path).path("phase").asString()));
+        verify(batch, times(2)).stop(id);
     }
 
     @Test
@@ -146,7 +184,8 @@ class BenchmarkTests {
     void stopWaitsForScriptCleanupAndKeepsOnlyFormalResults() throws Exception {
         java.nio.file.Files.writeString(state.resolve("controlled.py"), """
                 import os, sys, json
-                assert '--no-build' in sys.argv and os.environ['LITE_IMAGE'].endswith(':console')
+                assert '--no-build' in sys.argv and os.environ['LITE_IMAGE'] == 'litescheduler-console:console'
+                assert sys.version_info >= (3, 9)
                 assert 'CONSOLE_TOKEN' not in os.environ and 'SPRING_DATASOURCE_PASSWORD' not in os.environ
                 for phase in ('WARMUP', 'RUNNING'):
                     print('EVENT ' + json.dumps(dict(phase=phase, round=1, nodes=1, interval=100, shape='burst',
@@ -174,14 +213,14 @@ class BenchmarkTests {
     void resumesAnActiveClusterRunDespiteAnOfflineDatabase() throws Exception {
         String id = java.util.UUID.randomUUID().toString();
         Path home = java.nio.file.Files.createTempDirectory(state, "restart");
-        Path project = java.nio.file.Files.createDirectories(home.resolve("litescheduler"));
+        Path project = java.nio.file.Files.createDirectories(home.resolve("litescheduler-console"));
         java.nio.file.Files.writeString(project.resolve("active.json"), """
                 {"runId":"%s","batchId":"%s","mode":"cluster","phase":"RUNNING","canStop":true,
                  "startedAt":"2026-12-20T00:00:00Z","sequence":15,"registered":4,
                  "parameters":{"mode":"cluster","count":4,"cronExpression":"* * * * * *"}}
                 """.formatted(id, id));
         try (var restarted = new org.springframework.boot.builder.SpringApplicationBuilder(com.xq.admin.AdminApplication.class)
-                .run("--server.port=0", "--console.state=" + home, "--console.project=litescheduler",
+                .run("--server.port=0", "--console.state=" + home, "--console.project=litescheduler-console",
                         "--spring.datasource.url=jdbc:h2:mem:restart")) {
             port = Integer.parseInt(restarted.getEnvironment().getProperty("local.server.port"));
             var run = get("benchmarks?mode=cluster");

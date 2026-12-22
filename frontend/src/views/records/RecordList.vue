@@ -41,7 +41,7 @@ async function list(signal: AbortSignal): Promise<Page<Execution | Message>> {
   if (messages) return get('/api/messages', q, signal)
   const jobId = first(route.query, 'jobId')
   const scoped = ['executionId', 'executorId', 'batchId', 'from', 'to'].some(k => first(route.query, k))
-  if (validId(jobId) && !q.status.length && !q.includeBenchmarks && !scoped &&
+  if (validId(jobId) && !q.status.length && q.includeBenchmarks && !scoped &&
       cursors.value.length === page.value - 1 && !offline.value) {
     try {
       const items = await get<Execution[]>('/api/scheduler/jobs/' + jobId + '/executions',
