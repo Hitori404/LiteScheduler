@@ -80,7 +80,8 @@ public class ReportStore implements ReportEvidence {
             var result = get(id);
             return id.equals(result.get("batchId")) && "cluster".equals(result.get("mode"))
                     && "COMPLETED".equals(result.get("phase")) && Boolean.TRUE.equals(result.get("stopped"))
-                    && result.get("remaining") instanceof Number n && n.longValue() == 0;
+                    && result.get("remaining") instanceof Number n && n.longValue() == 0
+                    && com.xq.admin.batch.ClusterBatch.occurrencesResolved(result);
         } catch (RuntimeException e) {
             return false;
         }

@@ -48,6 +48,21 @@ final class Run {
         if (cluster && sample.get("backlog") instanceof Number backlog) {
             long peak = ((Number) state.getOrDefault("peakBacklog", 0)).longValue();
             state.put("peakBacklog", Math.max(peak, backlog.longValue()));
+            if (sample.get("shardsByNode") instanceof Map<?, ?> shards) {
+                @SuppressWarnings("unchecked")
+                var history = new ArrayList<>((List<Map<String, Object>>) state.getOrDefault("clusterSamples", List.of()));
+                int size = history.size();
+                // 同一分配方案保留首尾两个采样点，以便对照每次扩缩容前后。
+                if (size >= 2 && shards.equals(history.get(size - 1).get("shardsByNode"))
+                        && shards.equals(history.get(size - 2).get("shardsByNode"))) {
+                    history.removeLast();
+                }
+                history.add(Map.of("sampledAt", sample.get("sampledAt"), "nodes", sample.get("nodes"),
+                        "shardsByNode", shards, "backlog", backlog,
+                        "completedPerSecond", sample.get("completedPerSecond")));
+                if (history.size() > 60) history.removeFirst();
+                state.put("clusterSamples", history);
+            }
         }
         if (stopRequested) {
             state.put("canStop", false);
