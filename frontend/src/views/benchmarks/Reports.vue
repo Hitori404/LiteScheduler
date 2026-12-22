@@ -94,7 +94,7 @@ function reset() {
       </template>
     </section>
     <el-drawer :model-value="!!ids.length" :title="ids.length > 1 ? '对比报告' : '报告详情'" size="min(1050px, 94vw)" destroy-on-close @close="open()">
-      <ReportDetail v-if="ids.length" :ids="ids" />
+      <ReportDetail v-if="ids.length" :ids="ids" @refresh="refresh()" />
     </el-drawer>
   </div>
 </template>

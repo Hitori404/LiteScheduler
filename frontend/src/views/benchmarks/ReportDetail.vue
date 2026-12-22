@@ -4,8 +4,10 @@ import { get } from '@/api/http'
 import { useQuery } from '@/composables/useQuery'
 import { formatTime } from '@/utils/time'
 import { outcome, drain, anomalies, target, metric, type Report } from './model'
+import Cleanup from './Cleanup.vue'
 import Rounds from './Rounds.vue'
 
+const emit = defineEmits<{ refresh: [] }>()
 const props = defineProps<{ ids: string[] }>()
 const { data, error, loading, refresh, updatedAt } = useQuery(signal => Promise.all(props.ids.map(async id => {
   const report = await get<Report>('/api/reports/' + encodeURIComponent(id), {}, signal)
@@ -64,6 +66,8 @@ const differs = computed(() => rows.value.some(r => r.different && ['目标环�
       <span v-if="differs" class="warning">实验条件不同，请结合高亮项解读结果。</span>
     </div>
     <template v-if="data">
+      <Cleanup v-if="data.length === 1 && data[0].mode === 'cluster'" :key="data[0].reportId" :report="data[0]"
+        :stale="loading || !!error" @refresh="refresh(); emit('refresh')" />
       <div class="comparison">
         <table :class="{ pair: data.length > 1 }">
           <thead><tr><th>比较项</th><th v-for="(report, i) in data" :key="report.reportId">报告 {{ i + 1 }} · {{ target(report) }}</th></tr></thead>
