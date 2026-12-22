@@ -2,7 +2,7 @@
 param([switch]$TestProject)
 
 $ErrorActionPreference = 'Stop'
-$project = if ($TestProject) { 'litescheduler-it' } else { 'litescheduler' }
+$project = if ($TestProject) { 'litescheduler-it' } else { 'litescheduler-console' }
 $state = "$PSScriptRoot/.litescheduler/$project"
 if (Test-Path -LiteralPath "$state.pid") {
     $identity = Get-Content -LiteralPath "$state.pid"

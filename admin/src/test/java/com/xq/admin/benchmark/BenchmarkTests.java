@@ -169,7 +169,8 @@ class BenchmarkTests {
     void stopWaitsForScriptCleanupAndKeepsOnlyFormalResults() throws Exception {
         java.nio.file.Files.writeString(state.resolve("controlled.py"), """
                 import os, sys, json
-                assert '--no-build' in sys.argv and os.environ['LITE_IMAGE'].endswith(':console')
+                assert '--no-build' in sys.argv and os.environ['LITE_IMAGE'] == 'litescheduler-console:console'
+                assert sys.version_info >= (3, 9)
                 assert 'CONSOLE_TOKEN' not in os.environ and 'SPRING_DATASOURCE_PASSWORD' not in os.environ
                 for phase in ('WARMUP', 'RUNNING'):
                     print('EVENT ' + json.dumps(dict(phase=phase, round=1, nodes=1, interval=100, shape='burst',
@@ -197,14 +198,14 @@ class BenchmarkTests {
     void resumesAnActiveClusterRunDespiteAnOfflineDatabase() throws Exception {
         String id = java.util.UUID.randomUUID().toString();
         Path home = java.nio.file.Files.createTempDirectory(state, "restart");
-        Path project = java.nio.file.Files.createDirectories(home.resolve("litescheduler"));
+        Path project = java.nio.file.Files.createDirectories(home.resolve("litescheduler-console"));
         java.nio.file.Files.writeString(project.resolve("active.json"), """
                 {"runId":"%s","batchId":"%s","mode":"cluster","phase":"RUNNING","canStop":true,
                  "startedAt":"2026-12-20T00:00:00Z","sequence":15,"registered":4,
                  "parameters":{"mode":"cluster","count":4,"cronExpression":"* * * * * *"}}
                 """.formatted(id, id));
         try (var restarted = new org.springframework.boot.builder.SpringApplicationBuilder(com.xq.admin.AdminApplication.class)
-                .run("--server.port=0", "--console.state=" + home, "--console.project=litescheduler",
+                .run("--server.port=0", "--console.state=" + home, "--console.project=litescheduler-console",
                         "--spring.datasource.url=jdbc:h2:mem:restart")) {
             port = Integer.parseInt(restarted.getEnvironment().getProperty("local.server.port"));
             var run = get("benchmarks?mode=cluster");

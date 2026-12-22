@@ -31,15 +31,28 @@ class IsolatedBenchmark {
         this.script = script;
     }
 
-    private Process launch(Run run) throws IOException {
+    private List<String> python() throws InterruptedException, IOException {
+        var candidates = System.getProperty("os.name").startsWith("Windows")
+                ? List.of(List.of("py", "-3"), List.of("python"))
+                : List.of(List.of("python3"), List.of("python"));
+        for (var candidate : candidates) {
+            var check = new ArrayList<>(candidate);
+            check.addAll(List.of("-I", "-c", "import sys; sys.exit(sys.version_info < (3, 9))"));
+            try {
+                var process = builder(check).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+                if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly();
+                else if (process.exitValue() == 0) return candidate;
+            } catch (IOException unavailable) {
+                // The launcher is optional on Windows.
+            }
+        }
+        throw new IOException("Python 3.9+ required");
+    }
+
+    private Process launch(Run run) throws IOException, InterruptedException {
         var output = reports.home.resolve("experiments").resolve(run.id);
         Files.createDirectories(output.getParent());
-        var command = new ArrayList<String>();
-        if (System.getProperty("os.name").startsWith("Windows")) {
-            var python = Path.of(System.getenv().getOrDefault("LOCALAPPDATA", ""), "Programs/Python/Python313/python.exe");
-            if (Files.isRegularFile(python)) command.add(python.toString());
-            else command.addAll(List.of("py", "-3.13"));
-        } else command.add("python3");
+        var command = new ArrayList<>(python());
         command.addAll(List.of("-u", "-X", "utf8", script, "--no-build", "--events", "--output", output.toString()));
         for (var key : List.of("count", "seconds", "rounds", "timeout")) {
             command.add("--" + key);
@@ -47,6 +60,10 @@ class IsolatedBenchmark {
         }
         command.add("--intervals");
         for (var delay : (List<?>) run.parameters.get("intervals")) command.add(delay.toString());
+        return builder(command).start();
+    }
+
+    private ProcessBuilder builder(List<String> command) {
         var process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD);
         var env = process.environment();
         env.clear();
@@ -55,14 +72,14 @@ class IsolatedBenchmark {
             if (System.getenv(key) != null) env.put(key, System.getenv(key));
         }
         env.put("LITE_IMAGE", reports.project + ":console");
-        return process.start();
+        return process;
     }
 
     void execute(Run run) {
         var done = new CountDownLatch(1);
         finished = done;
         String terminal = "FAILED";
-        String error = "隔离压测启动或执行失败，请检查 Docker、镜像和 Python";
+        String error = "隔离压测启动或执行失败，请检查 Docker、镜像和 Python 3.9 或更高版本";
         var rounds = new ArrayList<Map<String, Object>>();
         try {
             Process process = launch(run);

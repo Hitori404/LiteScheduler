@@ -1,6 +1,6 @@
 # LiteScheduler 本机控制台
 
-在 Windows PowerShell 中从仓库根目录运行。准备 JDK 21、Node.js（推荐 24.15 或更高的 24.x）、npm、Docker Desktop 的 Linux 容器和支持 `!override` 的 Compose v2。隔离压测在 Windows 上使用 Python 3.13，先确认 `py -3.13 --version` 可用。首次构建需要下载依赖和镜像。
+在 Windows PowerShell 中从仓库根目录运行。准备 JDK 21、Node.js（推荐 24.15 或更高的 24.x）、npm、Docker Desktop 的 Linux 容器和支持 `!override` 的 Compose v2。隔离压测需要 Python 3.9 或更高版本。Windows 上依次检查 `py -3` 和 `python`，使用首个满足版本要求的解释器。首次构建需要下载依赖和镜像。
 
 ## 启动与停机
 
@@ -13,7 +13,7 @@
 
 构建将前端打入独立的 Admin JAR，并生成调度镜像。缺少产物时启动脚本会构建。代码更新后用 `.\stop.ps1` 再运行 `.\start.ps1 -Rebuild`。启动时需要本机 8090、13306、8081 和 8082 端口，增加 C、D、E 时还需 8083 至 8085。Admin 免登录，能管理 Docker 实例，限可信本机使用，勿对外转发。启动失败可检查 `.litescheduler` 下的日志。
 
-**已有数据请先备份。** 默认项目 `litescheduler` 复用同名 Compose 卷。控制台叠加配置 `compose.console.yaml` 让 MySQL 监听本机回环地址，初始化时通过 `deploy/batches.sql` 增加批次、任务归属、投递记录表和登记、清理存储过程，创建只读管理账号并调整调度账号授权。该变更会保留在现有库中。请持续使用叠加配置，单用基础配置校验同一库可能报结构不匹配。计划、历史、队列和凭据保留在命名卷中，报告保存在 `.litescheduler/<项目名>/reports`。停机脚本关闭 Admin 和本项目容器，保留这些数据。勿删除卷或单独重置凭据。
+默认项目 `litescheduler-console` 使用独立的 Compose 卷，保留基础项目 `litescheduler` 原有数据且不会自动导入。两个项目默认共用 8081、8082 端口，请勿同时启动。控制台叠加配置 `compose.console.yaml` 让 MySQL 监听本机回环地址，初始化时通过 `deploy/batches.sql` 增加批次、任务归属、投递记录表和登记、清理存储过程，创建只读管理账号并调整调度账号授权。计划、历史、队列和凭据保留在命名卷中，报告保存在 `.litescheduler/<项目名>/reports`。停机脚本关闭 Admin 和本项目容器，保留这些数据。勿删除卷或单独重置凭据。
 
 ## 演示路径
 

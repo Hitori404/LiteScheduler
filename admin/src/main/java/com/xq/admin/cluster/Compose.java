@@ -57,7 +57,7 @@ class Compose {
     }
 
     boolean configured() {
-        return project.equals("litescheduler") || project.equals("litescheduler-it");
+        return project.equals("litescheduler-console") || project.equals("litescheduler-it");
     }
 
     Map<Instance, String> states() {

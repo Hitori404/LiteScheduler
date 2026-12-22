@@ -63,8 +63,16 @@ async function click(label: string) {
   await flushPromises()
 }
 
-it('单计划历史用末项编号翻页，空页可回退且不猜测总数', async () => {
-  const view = await visit('/executions?jobId=52', ({ pathname, searchParams: q }) => {
+it('仅按计划编号查询仍默认排除压测执行', async () => {
+  const view = await visit('/executions?jobId=52', ({ pathname, searchParams: q }) =>
+    pathname === '/api/executions' && q.get('jobId') === '52' && q.get('includeBenchmarks') === 'false'
+      ? page([]) : [execution])
+  expect(view.text()).toContain('无匹配记录')
+  expect(view.text()).not.toContain('旧名称')
+})
+
+it('包含压测的单计划历史用末项编号翻页，空页可回退且不猜测总数', async () => {
+  const view = await visit('/executions?jobId=52&includeBenchmarks=true', ({ pathname, searchParams: q }) => {
     if (pathname !== '/api/scheduler/jobs/52/executions' || q.get('limit') !== '20') return page([])
     if (q.get('beforeExecutionId') === '81') return []
     return Array.from({ length: 20 }, (_, i) => ({ ...execution, executionId: String(100 - i) }))

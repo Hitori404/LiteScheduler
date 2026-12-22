@@ -71,6 +71,15 @@ it('按名称检索全库并回到第一页，长编号完整传给执行记录'
   expect(visible()).toContain('共 1 项')
   await click('查看历史')
   expect(router.currentRoute.value.query.jobId).toBe(job.jobId)
+  router.back()
+  await flushPromises()
+  expect(visible()).toContain('共 1 项')
+  router.back()
+  await flushPromises()
+  expect(visible()).toContain('第 2 页')
+  router.back()
+  await flushPromises()
+  expect(visible()).toContain('定时通知')
 })
 
 it('新建只提交校验和修剪后的名称、规则，服务端无触发点时允许修改后提交', async () => {
