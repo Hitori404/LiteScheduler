@@ -85,11 +85,12 @@ class BenchmarkApi {
     }
 
     private void track(Run run, boolean first) {
-        boolean registered = false;
-        int absent = 0;
-        String stopError = "STOPPING".equals(run.snapshot().get("phase"))
-                ? Objects.toString(run.snapshot().get("error"), "暂停结果待核对，请先刷新确认") : null;
+        var initial = run.snapshot();
+        String startError = (String) initial.get("error");
+        String stopError = "STOPPING".equals(initial.get("phase"))
+                ? Objects.toString(initial.get("error"), "暂停结果待核对，请先刷新确认") : null;
         while (!run.finished && !closing) {
+            boolean starting = first;
             boolean stopping = false;
             try {
                 Map<String, Object> sample;
@@ -99,7 +100,7 @@ class BenchmarkApi {
                 } else {
                     sample = batch.sample(run.id);
                 }
-                registered = true;
+                starting = false;
                 if (run.takeStopRequest() && !Boolean.TRUE.equals(sample.get("stopped"))) {
                     stopping = true;
                     sample = batch.stop(run.id);
@@ -117,16 +118,19 @@ class BenchmarkApi {
                     return;
                 }
             } catch (RuntimeException error) {
-                if (!registered && error instanceof ResponseStatusException e
-                        && e.getStatusCode().equals(NOT_FOUND) && ++absent >= 5) {
-                    run.finish(reports, "FAILED", "启动失败，未查到批次登记");
+                if (starting && error instanceof ResponseStatusException e && e.getStatusCode().is4xxClientError()
+                        && !e.getStatusCode().equals(REQUEST_TIMEOUT) && !e.getStatusCode().equals(NOT_FOUND)) {
+                    run.finish(reports, "FAILED", "启动失败。" + detail(error));
                     return;
                 }
-                if (stopping) {
-                    stopError = "暂停结果待核对，请先刷新确认。" + detail(error);
+                String phase = (String) run.snapshot().get("phase");
+                if (stopping) stopError = "暂停结果待核对，请先刷新确认。" + detail(error);
+                String message = "采样失败，正在重新核对批次。" + detail(error);
+                if ("STARTING".equals(phase)) {
+                    if (startError == null) startError = "登记结果待核对，请先刷新确认。" + detail(error);
+                    message = startError;
                 }
-                run.update((String) run.snapshot().get("phase"), Map.of("canStop", false, "error",
-                        stopError != null ? stopError : "登记或采样未确认，正在重新核对批次"));
+                run.update(phase, Map.of("canStop", false, "error", stopError != null ? stopError : message));
             }
             try {
                 Thread.sleep(1000);

@@ -105,6 +105,30 @@ class BenchmarkTests {
     }
 
     @Test
+    void lateRegistrationAfterTimeoutRemainsTrackedWithoutResubmission() throws Exception {
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        when(batch.start(anyString(), eq(2), anyString()))
+                .thenThrow(new ResponseStatusException(HttpStatus.BAD_GATEWAY, "登记响应超时"));
+        when(batch.sample(anyString())).thenAnswer(call -> {
+            if (reads.incrementAndGet() <= 5) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "尚未登记此批次");
+            return Map.of("registered", 2, "stopped", false);
+        });
+        when(batch.stop(anyString())).thenReturn(Map.of("stopped", true, "remaining", 0, "ok", true));
+        String id = json.readTree(http("POST", "benchmarks", CLUSTER, 202)).path("runId").asString();
+        String path = "benchmarks/" + id;
+        await().until(() -> reads.get() >= 5);
+        var pending = get("benchmarks?mode=cluster");
+        assertThat(pending.path("runId").asString()).isEqualTo(id);
+        assertThat(pending.path("error").asString()).contains("登记响应超时", "待核对");
+        assertThat(pending.path("canStop").asBoolean()).isFalse();
+        await().until(() -> get(path).path("canStop").asBoolean());
+        verify(batch).start(id, 2, "* * * * * *");
+        verify(batch, never()).stop(anyString());
+        http("POST", path + "/stop", "", 202);
+        await().until(() -> "COMPLETED".equals(get(path).path("phase").asString()));
+    }
+
+    @Test
     void keepsTrackingUntilStoppedAndSettledThenPersistsTheFailedReconciliation() throws Exception {
         String body = """
                 {"mode":"cluster","count":2,"cronExpression":"* * * * * *"}
