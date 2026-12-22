@@ -29,7 +29,7 @@ final class Run {
         state.put("mode", parameters.get("mode"));
         state.put("parameters", parameters);
         state.put("startedAt", Instant.now().toString());
-        state.put("canStop", true);
+        state.put("canStop", !cluster);
         state.put("cleanupAllowed", false);
         state.put("rounds", List.of());
         state.put("environment", Map.of("project", store.project, "image", store.project + ":console"));
