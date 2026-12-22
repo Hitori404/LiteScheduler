@@ -340,7 +340,8 @@ def SourceRevision(folder):
     """仅在项目目录包含 Git 元数据时读取版本。解压版仍可按镜像编号核对。"""
     if not (folder / ".git").exists() or not shutil.which("git"):
         return None
-    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, capture_output=True, text=True)
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=10)
     return result.stdout.strip() if result.returncode == 0 else None
 
 
