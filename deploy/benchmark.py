@@ -3,6 +3,9 @@
 import argparse
 import json
 import math
+import os
+import statistics
+import threading
 import re
 import shutil
 import subprocess
@@ -11,7 +14,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from cluster import Cluster, Command, root
+from cluster import Cancelled, Cluster, Command, root
 from report import RoundName, WriteReport, shapes
 
 # 在独立库反查缺少上游记录的输出，以免从计划出发的连接漏掉异常行。
@@ -174,7 +177,7 @@ def Prepare(cluster, count, seconds, folder):
     return expected
 
 
-def Observe(cluster, expected, timeout):
+def Observe(cluster, expected, timeout, progress=None):
     """记录首次同时可见的执行与首次消息，以及各采样点到期未完成的任务数。"""
     lower, upper = min(expected), max(expected)
     deadline = time.monotonic() + timeout
@@ -215,6 +218,8 @@ def Observe(cluster, expected, timeout):
         due = sum(1 for value in expected.values() if value <= now)
         samples.append({"at": now, "due": due, "scheduled": len(observed), "sent": sent,
                         "done": completed, "backlog": due - completed, "queryMs": cost, "queuedByShard": waiting})
+        if progress:
+            progress(dict(due=due, scheduled=len(observed), sent=sent, completed=completed, backlog=due-completed))
         if completed == sent == len(expected):
             break
         time.sleep(0.1)
@@ -252,11 +257,11 @@ def Results(cluster, expected, observed):
     return result
 
 
-def RunRound(cluster, folder, count, seconds, timeout):
+def RunRound(cluster, folder, count, seconds, timeout, progress=None):
     """执行一组固定输入，保存清单、采样、逐条结果和报告，发现对账问题时失败退出。"""
     folder.mkdir(parents=True)
     expected = Prepare(cluster, count, seconds, folder)
-    samples, observed = Observe(cluster, expected, timeout)
+    samples, observed = Observe(cluster, expected, timeout, progress)
     Save(folder / "samples.json", samples)
     if not samples:
         raise TimeoutError(f"观察期限内没有返回采样结果 {folder}")
@@ -271,6 +276,9 @@ def RunRound(cluster, folder, count, seconds, timeout):
     report["queryP95"] = Percentile([item["queryMs"] for item in samples], 95)
     report["sampleGapP95"] = Percentile([b["at"] - a["at"] for a, b in zip(samples, samples[1:])], 95)
     Save(folder / "summary.json", report)
+    if progress:
+        progress(dict(report, finalRound=True, sent=report["confirmed"], due=count,
+                      backlog=count-report["completed"]))
     print(folder.name, "completed", report["completed"], "startP99", report["startP99"],
           "drainMs", report["drainMs"], "ok", report["ok"], flush=True)
     if not report["ok"]:
@@ -278,15 +286,33 @@ def RunRound(cluster, folder, count, seconds, timeout):
     return report
 
 
+def Emit(args, **event):
+    if args.events:
+        print("EVENT " + json.dumps(event), flush=True)
+
+
 def Measure(args, delay, output):
     """为一个分发间隔建两个独立集群。轮流测量，单个时刻只给一组加压。"""
     phase = output / str(delay)
-    clusters = [Cluster(1, delay, args.port), Cluster(2, delay, args.port + 2)]
+    clusters = [Cluster(n, delay, args.port + 2*(n-1), args.stop, args.no_build) for n in (1, 2)]
+
+    def measure_one(cluster, iteration, shape, folder, seconds):
+        def progress(sample):
+            Emit(args, phase="RUNNING" if iteration else "WARMUP", interval=delay, round=iteration,
+                 shape=shape, nodes=cluster.nodes, **sample)
+        cluster.CheckStop()
+        report = RunRound(cluster, folder, args.count, seconds, args.timeout, progress)
+        if iteration:
+            args.results.append(report)
+
+    started = []
     try:
         # 两个集群从空卷开始，使用相同预热输入，预热不参与统计。
         for cluster in clusters:
+            cluster.CheckStop()
+            started.append(cluster)
             cluster.Start()
-            RunRound(cluster, phase / f"warmup-{cluster.nodes}", args.count, 1, args.timeout)
+            measure_one(cluster, 0, "burst", phase / f"warmup-{cluster.nodes}", 1)
         # 每一轮颠倒实例数的测量顺序，分别施加均匀到期和同秒突发。
         for iteration in range(1, args.rounds + 1):
             # 同一批任务分别按给定时长分布或集中在一秒到期。
@@ -295,12 +321,19 @@ def Measure(args, delay, output):
                 # 同一个时刻只给一个集群加压。
                 for cluster in clusters:
                     folder = phase / RoundName(iteration, shape, cluster.nodes)
-                    RunRound(cluster, folder, args.count, seconds, args.timeout)
+                    measure_one(cluster, iteration, shape, folder, seconds)
             clusters.reverse()
     finally:
         # 只回收本次随机命名的压测项目，保留宿主机原始数据和演示环境。
-        for cluster in clusters:
-            cluster.Close()
+        failed = False
+        for cluster in started:
+            try:
+                cluster.Close()
+            except Exception:
+                failed = True
+        if failed:
+            Emit(args, phase="CLEANUP_FAILED")
+            raise RuntimeError("隔离环境回收失败")
 
 
 def SourceRevision(folder):
@@ -322,25 +355,47 @@ def Main():
     parser.add_argument("--intervals", type=int, nargs="+", default=[1000, 100])
     parser.add_argument("--output", type=Path, default=root / "target" / time.strftime("bench-%Y%m%d-%H%M%S"))
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--events", action="store_true")
     args = parser.parse_args()
+    args.stop = threading.Event() if args.events else None
+    args.results = []
+    if args.events:
+        def watch():
+            os.read(0, 1)
+            args.stop.set()
+        threading.Thread(target=watch, daemon=True).start()
     if min(args.rounds, args.count, args.seconds, *args.intervals) < 1 or args.timeout < args.seconds + 2:
         parser.error("轮次、负载、间隔需为正数，观察时间应覆盖整个到期窗口")
     args.output.mkdir(parents=True, exist_ok=False)
     if not args.no_build:
         Command(["docker", "compose", "build", "app-a"])
+    image = os.environ.get("LITE_IMAGE", "litescheduler:local")
     environment = {"count": args.count, "seconds": args.seconds, "rounds": args.rounds,
                    "intervals": args.intervals, "samplingDelayMs": 100,
                    "git": SourceRevision(root),
-                   "image": Command(["docker", "image", "inspect", "litescheduler:local", "--format", "{{.Id}}"]),
+                   "image": Command(["docker", "image", "inspect", image, "--format", "{{.Id}}"]),
                    "docker": Command(["docker", "info", "--format", "{{.ServerVersion}} {{.NCPU}} {{.MemTotal}}"]),
-                   "java": Command(["docker", "run", "--rm", "--entrypoint", "java", "litescheduler:local",
+                   "java": Command(["docker", "run", "--rm", "--entrypoint", "java", image,
                                     "--version"])}
     Save(args.output / "environment.json", environment)
-    print(args.output, flush=True)
+    Emit(args, phase="STARTING", environment=environment)
+    if not args.events:
+        print(args.output, flush=True)
     # 一档只改分发间隔，调度、消费、日志和 MySQL 参数保持一致。
-    for delay in args.intervals:
-        Measure(args, delay, args.output)
+    try:
+        for delay in args.intervals:
+            Measure(args, delay, args.output)
+        if args.stop and args.stop.is_set():
+            raise Cancelled()
+    except Cancelled:
+        Emit(args, phase="STOPPED")
+        return
     WriteReport([args.output], args.output / "report.md")
+    results = args.results
+    summary = {key: statistics.median(r[key] for r in results)
+               for key in ("completedPerSecond", "startP99", "drainMs")}
+    Emit(args, phase="COMPLETED", ok=True, peakBacklog=max(r["peakBacklog"] for r in results),
+         aggregation="正式轮次中位数，峰值积压取最大值", **summary)
 
 
 if __name__ == "__main__":
