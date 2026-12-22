@@ -22,12 +22,13 @@ public class ReportStore implements ReportEvidence {
 
     ReportStore(ObjectMapper json, @Value("${console.state:.litescheduler}") String root,
                 @Value("${console.project:litescheduler}") String project) {
-        if (!Set.of("litescheduler", "litescheduler-it").contains(project)) {
-            throw new IllegalArgumentException("未知演示项目");
-        }
         this.json = json;
-        this.project = project;
-        home = Path.of(root, project);
+        this.project = Set.of("litescheduler", "litescheduler-it").contains(project) ? project : "";
+        home = Path.of(root, this.project);
+    }
+
+    void requireProject() {
+        if (project.isEmpty()) throw new ResponseStatusException(SERVICE_UNAVAILABLE, "尚未配置演示项目，压测不可用");
     }
 
     private Path file(String id) {
@@ -64,6 +65,7 @@ public class ReportStore implements ReportEvidence {
     }
 
     Map<String, Object> get(String id) {
+        requireProject();
         var result = read(file(id));
         if (!id.equals(result.get("reportId")) || !id.equals(result.get("runId"))
                 || result.get("finishedAt") == null || !(result.get("ok") instanceof Boolean)) {
@@ -85,6 +87,7 @@ public class ReportStore implements ReportEvidence {
     }
 
     List<Map<String, Object>> list(String mode, Boolean ok, Instant from, Instant to) {
+        requireProject();
         try (var files = Files.list(home.resolve("reports"))) {
             return files.filter(p -> p.toString().endsWith(".json"))
                     .map(p -> get(p.getFileName().toString().replace(".json", "")))

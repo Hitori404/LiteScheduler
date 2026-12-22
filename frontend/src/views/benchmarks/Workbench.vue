@@ -8,6 +8,7 @@ import { Play, FlaskConical, Activity, ArrowRight } from 'lucide-vue-next'
 import { errorText, write, ApiError } from '@/api/http'
 import { formatTime } from '@/utils/time'
 import { type Mode, type Run, phases, finished, workload, metric } from './model'
+import Rounds from './Rounds.vue'
 import { useRun } from './useRun'
 
 const { mode } = defineProps<{ mode: Mode }>()
@@ -117,7 +118,7 @@ async function stop() {
           </div>
         </div>
         <template v-else>
-        <div class="panel-head"><h2>负载配置</h2><span class="muted">各组合单独预热</span></div>
+        <div class="panel-head"><h2>负载配置</h2><span class="muted">各档间隔分别预热</span></div>
         <div class="fields">
           <label v-for="[key, label] in fields" :key="key">{{ label }}
             <el-input v-model="draft[key]" :aria-label="label" :aria-invalid="attempted && !!issues[key]" :disabled="busy" />
@@ -181,6 +182,7 @@ async function stop() {
         </el-button>
       </template>
     </section>
+    <Rounds :rounds="report.data.value?.rounds ?? run?.rounds" />
   </div>
 </template>
 
