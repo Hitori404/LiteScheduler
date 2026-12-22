@@ -2,7 +2,7 @@
 param([switch]$TestProject)
 
 $ErrorActionPreference = 'Stop'
-$project = if ($TestProject) { 'litescheduler-it' } else { 'litescheduler' }
+$project = if ($TestProject) { 'litescheduler-it' } else { 'litescheduler-console' }
 
 Push-Location "$PSScriptRoot/frontend"
 try {

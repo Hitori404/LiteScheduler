@@ -21,9 +21,9 @@ public class ReportStore implements ReportEvidence {
     final String project;
 
     ReportStore(ObjectMapper json, @Value("${console.state:.litescheduler}") String root,
-                @Value("${console.project:litescheduler}") String project) {
+                @Value("${console.project:litescheduler-console}") String project) {
         this.json = json;
-        this.project = Set.of("litescheduler", "litescheduler-it").contains(project) ? project : "";
+        this.project = Set.of("litescheduler-console", "litescheduler-it").contains(project) ? project : "";
         home = Path.of(root, this.project);
     }
 

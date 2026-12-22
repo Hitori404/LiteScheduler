@@ -19,7 +19,7 @@ class ConsoleShutdown {
 
     @EventListener(ApplicationReadyEvent.class)
     void listenForLocalStop() {
-        if (!project.equals("litescheduler") && !project.equals("litescheduler-it")) return;
+        if (!project.equals("litescheduler-console") && !project.equals("litescheduler-it")) return;
         Path marker = Path.of(".litescheduler", project + ".stop");
         String pid = Long.toString(ProcessHandle.current().pid());
         Thread.startVirtualThread(() -> {

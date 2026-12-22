@@ -2,7 +2,7 @@
 param([switch]$TestProject, [switch]$Rebuild)
 
 $ErrorActionPreference = 'Stop'
-$project = if ($TestProject) { 'litescheduler-it' } else { 'litescheduler' }
+$project = if ($TestProject) { 'litescheduler-it' } else { 'litescheduler-console' }
 $compose = @('compose', '-p', $project, '-f', 'compose.yaml', '-f', 'compose.console.yaml')
 $state = "$PSScriptRoot/.litescheduler/$project"
 Push-Location $PSScriptRoot
