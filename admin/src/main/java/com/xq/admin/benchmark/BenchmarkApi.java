@@ -87,7 +87,10 @@ class BenchmarkApi {
     private void track(Run run, boolean first) {
         boolean registered = false;
         int absent = 0;
+        String stopError = "STOPPING".equals(run.snapshot().get("phase"))
+                ? Objects.toString(run.snapshot().get("error"), "暂停结果待核对，请先刷新确认") : null;
         while (!run.finished && !closing) {
+            boolean stopping = false;
             try {
                 Map<String, Object> sample;
                 if (first) {
@@ -97,12 +100,15 @@ class BenchmarkApi {
                     sample = batch.sample(run.id);
                 }
                 registered = true;
-                if (run.stopRequested && !Boolean.TRUE.equals(sample.get("stopped"))) {
+                if (run.takeStopRequest() && !Boolean.TRUE.equals(sample.get("stopped"))) {
+                    stopping = true;
                     sample = batch.stop(run.id);
+                    stopping = false;
+                    stopError = null;
                 }
                 boolean stopped = Boolean.TRUE.equals(sample.get("stopped"));
                 var current = new LinkedHashMap<>(sample);
-                current.put("error", null);
+                current.put("error", stopped ? null : stopError);
                 current.put("canStop", !stopped);
                 run.update(stopped ? "DRAINING" : "RUNNING", current);
                 checkpoint(run);
@@ -116,8 +122,11 @@ class BenchmarkApi {
                     run.finish(reports, "FAILED", "启动失败，未查到批次登记");
                     return;
                 }
-                run.update((String) run.snapshot().get("phase"), Map.of("error",
-                        run.stopRequested ? "暂停未确认，正在重新核对批次" : "登记或采样未确认，正在重新核对批次"));
+                if (stopping) {
+                    stopError = "暂停结果待核对，请先刷新确认。" + detail(error);
+                }
+                run.update((String) run.snapshot().get("phase"), Map.of("canStop", false, "error",
+                        stopError != null ? stopError : "登记或采样未确认，正在重新核对批次"));
             }
             try {
                 Thread.sleep(1000);
@@ -126,6 +135,11 @@ class BenchmarkApi {
                 return;
             }
         }
+    }
+
+    private String detail(RuntimeException error) {
+        return error instanceof ResponseStatusException e && e.getReason() != null
+                ? e.getReason() : "请求失败";
     }
 
     @GetMapping("/benchmarks/{id}")
