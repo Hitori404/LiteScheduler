@@ -23,8 +23,24 @@
 
 ## 开发与验证
 
+根目录的 [父 POM](pom.xml) 统一管理 Java 21、Spring Boot 和依赖版本。两个模块分别打包为可独立启动的 Spring Boot 应用。
+
+| 模块 | 职责 | 构建产物 |
+| --- | --- | --- |
+| [admin](admin/pom.xml) | 托管前端、查询数据库、通过 HTTP 调用调度节点 | `admin/target/admin.jar` |
+| [core](core/pom.xml) | 提供任务 API，负责调度、消息分发、执行和恢复 | `core/target/core.jar` |
+
+在根目录运行 Maven 可同时验证两个模块，也可用 `-pl` 选择一个模块。Maven 直接使用已有的 `frontend/dist`，不会执行 npm。首次构建控制台或更新页面后，请运行 `.\build.ps1` 生成最新前端资源并打包。
+
 ```powershell
-.\mvnw.cmd -f admin/pom.xml test
+.\mvnw.cmd verify
+.\mvnw.cmd -pl admin test
+.\mvnw.cmd -pl core test
+```
+
+单独开发和测试前端时，在根目录执行以下命令。
+
+```powershell
 Push-Location frontend
 npm.cmd ci
 npm.cmd test

@@ -16,7 +16,7 @@ try {
 
 Push-Location $PSScriptRoot
 try {
-    .\mvnw.cmd -f admin/pom.xml -DskipTests clean package
+    .\mvnw.cmd -pl admin -DskipTests clean package
     if ($LASTEXITCODE) { throw 'Admin build failed' }
     docker compose -p $project -f compose.yaml -f compose.console.yaml build app-a
     if ($LASTEXITCODE) { throw 'Scheduler image build failed' }

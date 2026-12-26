@@ -1,6 +1,5 @@
 **
 !Dockerfile
 !pom.xml
-!src/
-!src/main/
-!src/main/**
+!core/pom.xml
+!core/src/main/**
