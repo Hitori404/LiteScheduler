@@ -1,9 +1,22 @@
 import { afterEach, expect, it } from 'vitest'
 import axios from 'axios'
-import { get, write } from '@/api/http'
+import { get, upload, write } from '@/api/http'
 
 const adapter = axios.defaults.adapter
 afterEach(() => { axios.defaults.adapter = adapter })
+
+it('直接发送脚本文件和原请求编号，按字符串保留资源编号', async () => {
+  const file = new File(["print('中文')"], '日报 + 1.py')
+  const requestId = crypto.randomUUID()
+  const requests: unknown[] = []
+  axios.defaults.adapter = async config => {
+    requests.push([config.method, config.params, config.data, config.headers['Content-Type']])
+    return { config, data: '{"resourceId":9007199254740993}', status: 200, statusText: 'OK', headers: {} }
+  }
+  const resource = await upload('/api/resources', file, requestId)
+  expect(requests).toEqual([['post', { requestId, fileName: file.name }, file, 'application/octet-stream']])
+  expect(resource).toEqual({ resourceId: '9007199254740993' })
+})
 
 it('保留计划编号和版本的全部精度，编辑时按原始整数版本提交', async () => {
   const json = '{"jobId":9223372036854775807,"version":9007199254740993,"jobName":"夜班"}'

@@ -58,7 +58,7 @@ async function close(path: string) {
       </RouterLink>
       <nav aria-label="主导航">
         <template v-for="group in groups" :key="group.name">
-          <RouterLink v-if="group.pages.length === 1" class="group" to="/dashboard" :title="group.name" :aria-label="group.name">
+          <RouterLink v-if="group.pages.length === 1" class="group" :to="group.pages[0].path" :title="group.name" :aria-label="group.name">
             <component :is="group.icon" :size="18" /><span v-if="!collapsed">{{ group.name }}</span>
           </RouterLink>
           <template v-else>

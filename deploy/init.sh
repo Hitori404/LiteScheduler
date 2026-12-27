@@ -28,6 +28,8 @@ if [[ "${LITE_CONSOLE:-false}" == true ]]; then
   [[ "$database" == lite_scheduler && "$LITE_MEASURE" != true ]] || exit 1
   "${client[@]}" "$reference" < /deploy/batches.sql
   "${client[@]}" "$database" < /deploy/batches.sql
+  "${client[@]}" "$reference" < /deploy/programs.sql
+  "${client[@]}" "$database" < /deploy/programs.sql
 fi
 
 # 入参为库名。按表、列、索引的完整定义排序，输出可重复比较的结构签名。
@@ -81,9 +83,14 @@ GRANT SELECT ON $database.benchmark_job TO 'scheduler'@'%';
 GRANT SELECT,INSERT,UPDATE(acked_at) ON $database.benchmark_delivery TO 'scheduler'@'%';
 GRANT EXECUTE ON PROCEDURE $database.register_benchmark TO 'scheduler'@'%';
 GRANT EXECUTE ON PROCEDURE $database.clean_benchmark TO 'scheduler'@'%';
+GRANT SELECT, INSERT(request_id,file_name,entry_point,size_bytes,sha256,bucket,object_key,created_at),
+      UPDATE(status,failure_reason,verification_version) ON $database.program_resource TO 'scheduler'@'%';
+GRANT SELECT(resource_id,request_id,file_name,entry_point,size_bytes,status,failure_reason,created_at)
+      ON $database.program_resource TO 'console_reader'@'%';
 SQL
   # 按通过结构校验的表逐一授权，避开 MySQL 库级授权中的下划线通配符。
   for table in $("${client[@]}" "$reference" -e 'SHOW TABLES'); do
+    [[ "$table" == program_resource ]] && continue
     "${client[@]}" "$database" -e "GRANT SELECT ON $database.$table TO 'console_reader'@'%'"
   done
   MYSQL_PWD=$reader mysql -hmysql -uconsole_reader "$database" -e 'SELECT COUNT(*) FROM benchmark_batch'

@@ -61,7 +61,7 @@ export function first(q: LocationQuery, name: string) {
   return values(q, name)[0] || ''
 }
 
-export const validId = (id: string) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+export { validId } from '@/utils/id'
 
 export function messagesFor(executionId: string, attemptNo: number, origin: string) {
   return { path: '/messages', query: { executionId, attemptNo, origin } }

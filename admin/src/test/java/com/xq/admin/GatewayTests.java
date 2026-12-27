@@ -9,7 +9,9 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import tools.jackson.databind.ObjectMapper;
 
 import java.net.InetSocketAddress;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -72,6 +74,39 @@ class GatewayTests {
         http.perform(post("/api/scheduler/jobs").contentType("application/json").content("{}"))
                 .andExpect(status().isBadGateway());
         assertThat(created).hasValue(1);
+    }
+
+    @Test
+    void uploadForwardsOnlyTheScriptAndServerCredentialAndDoesNotReplayLostResponse() throws Exception {
+        String id = "36594e3e-f731-461b-bccc-e1a3b55c951a";
+        String name = "日报 + 1&2.py";
+        byte[] script = "print('你好')\n".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger received = new AtomicInteger();
+        scheduler.createContext("/resources", exchange -> {
+            try (exchange) {
+                var query = exchange.getRequestURI().getRawQuery();
+                if (!"test-token".equals(exchange.getRequestHeaders().getFirst("X-Admin-Token"))
+                        || !"application/octet-stream".equals(exchange.getRequestHeaders().getFirst("Content-Type"))
+                        || !query.contains("fileName=" + URLEncoder.encode(name, StandardCharsets.UTF_8))
+                        || !query.contains("requestId=" + id)
+                        || !Arrays.equals(script, exchange.getRequestBody().readAllBytes())) {
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                if (received.incrementAndGet() == 1) return;
+                byte[] data = "{\"resourceId\":\"9007199254740993\",\"status\":\"READY\"}".getBytes();
+                exchange.sendResponseHeaders(200, data.length);
+                exchange.getResponseBody().write(data);
+            }
+        });
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            var result = http.perform(post("/api/resources").param("fileName", name).param("requestId", id)
+                    .header("X-Admin-Token", "forged").contentType("application/octet-stream").content(script));
+            if (attempt == 1) result.andExpect(status().isBadGateway());
+            else result.andExpect(status().isOk()).andExpect(jsonPath("$.resourceId").value("9007199254740993"))
+                    .andExpect(header().doesNotExist("X-Admin-Token"));
+            assertThat(received).hasValue(attempt);
+        }
     }
 
     @Test

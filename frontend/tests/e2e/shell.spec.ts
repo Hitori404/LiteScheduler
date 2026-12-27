@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-test('管理接口不可用仍可浏览六组菜单与十五个入口，刷新和关闭页签保留查询', async ({ page }) => {
+test('管理接口不可用仍可浏览七组菜单与十六个入口，刷新和关闭页签保留查询', async ({ page }) => {
   await page.route(url => url.pathname.startsWith('/api/'), route => route.fulfill({ status: 503, body: '' }))
   await page.goto('/')
   await expect(page).toHaveURL(/#\/dashboard$/)
@@ -16,6 +16,13 @@ test('管理接口不可用仍可浏览六组菜单与十五个入口，刷新�
     压测中心: ['在线压测', '集群压测', '压测报告']
   }
   await expect(nav.getByRole('link', { name: '数据概览' })).toHaveAttribute('aria-current', 'page')
+  await expect(nav.locator('.group')).toHaveText(['数据概览', '任务管理', '资源中心', '调度记录', '集群管理', '系统监控', '压测中心'])
+  await nav.getByRole('link', { name: '资源中心' }).click()
+  await expect(page).toHaveURL(/#\/resources$/)
+  await expect(position).toContainText('资源中心')
+  await expect(page.getByRole('main').getByRole('button', { name: '上传脚本' })).toBeVisible()
+  await nav.getByRole('link', { name: '数据概览' }).click()
+  await expect(page).toHaveURL(/#\/dashboard$/)
   for (const [group, entries] of Object.entries(groups)) {
     const section = nav.getByRole('button', { name: group })
     if (await section.getAttribute('aria-expanded') !== 'true') await section.click()
@@ -27,7 +34,7 @@ test('管理接口不可用仍可浏览六组菜单与十五个入口，刷新�
       await expect(tabs.getByRole('link', { name, exact: true })).toHaveAttribute('aria-current', 'page')
     }
   }
-  await expect(tabs.getByRole('link')).toHaveCount(15)
+  await expect(tabs.getByRole('link')).toHaveCount(16)
   await page.goto('/#/executions?jobId=42')
   await page.reload()
   await expect(position).toContainText('执行记录')

@@ -1,7 +1,17 @@
 x-console: &console
   image: ${COMPOSE_PROJECT_NAME}:console
+  depends_on:
+    program-s3:
+      condition: service_started
   environment:
     LITESCHEDULER_CONSOLE_ENABLED: "true"
+    SPRING_CONFIG_IMPORT: "configtree:/run/db-client/,configtree:/run/mq-client/,configtree:/run/program-client/"
+    LITESCHEDULER_PROGRAMS_ENDPOINT: http://seaweedfs:8333
+    LITESCHEDULER_PROGRAMS_BUCKET: lite-programs
+    LITESCHEDULER_PROGRAMS_MAXBYTES: "${LITE_PROGRAM_MAX_BYTES:-104857600}"
+  volumes:
+    - program-client:/run/program-client:ro
+  networks: [default, storage]
 
 x-extra: &extra
   <<: *console
@@ -16,6 +26,52 @@ services:
       LITE_CONSOLE: "true"
     volumes:
       - admin-client:/run/admin-client
+      - program-client:/run/program-client
+      - program-store:/run/program-store
+  # 单节点的 Filer、Master 和卷服务只绑定容器回环地址，避免绕过 S3 读取文件。
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    entrypoint: ["/usr/bin/weed"]
+    command:
+      - mini
+      - -dir=/data
+      - -ip=127.0.0.1
+      - -ip.bind=127.0.0.1
+      - -s3=false
+      - -webdav=false
+      - -admin.ui=false
+      - -bucket=lite-programs,lite-logs,lite-artifacts
+    networks: [storage]
+    volumes:
+      - program-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8888/buckets/lite-programs/"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  program-s3:
+    image: chrislusf/seaweedfs:4.59
+    network_mode: service:seaweedfs
+    depends_on:
+      credentials:
+        condition: service_completed_successfully
+      seaweedfs:
+        condition: service_healthy
+    entrypoint: ["/usr/bin/weed"]
+    command:
+      - s3
+      - -filer=127.0.0.1:8888
+      - -ip.bind=0.0.0.0
+      - -config=/run/program-store/s3.json
+      - -iam=false
+      - -autoCreateBucket=false
+    volumes:
+      - program-store:/run/program-store:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'test "$$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8333/lite-programs/)" = 403']
+      interval: 3s
+      timeout: 3s
+      retries: 20
   db-init:
     environment:
       LITE_CONSOLE: "true"
@@ -41,3 +97,10 @@ services:
 
 volumes:
   admin-client:
+  program-client:
+  program-store:
+  program-data:
+
+networks:
+  storage:
+    internal: true

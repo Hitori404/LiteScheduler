@@ -1,0 +1,92 @@
+package com.xq.litescheduler.program;
+
+import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+
+import java.io.OutputStream;
+import java.net.URI;
+import java.security.DigestInputStream;
+import java.time.Duration;
+import java.util.HexFormat;
+
+@Component
+@ConditionalOnProperty(name = "litescheduler.programs.endpoint")
+class ProgramStorage {
+    private final S3Client client;
+
+    ProgramStorage(@Value("${litescheduler.programs.endpoint}") URI endpoint,
+                   @Value("${litescheduler.programs.access-key}") String accessKey,
+                   @Value("${litescheduler.programs.secret-key}") String secretKey) {
+        client = S3Client.builder().endpointOverride(endpoint).region(Region.US_EAST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey)))
+                .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true)
+                        .chunkedEncodingEnabled(false).build())
+                .requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)
+                .overrideConfiguration(c -> c.apiCallTimeout(Duration.ofMinutes(1))
+                        .retryStrategy(r -> r.maxAttempts(1)))
+                .build();
+    }
+
+    enum Verification {
+        MATCH(null),
+        MISMATCH("程序文件校验失败"),
+        MISSING("程序文件未保存，请检查私有存储"),
+        UNAVAILABLE("程序文件保存或读取失败，请检查私有存储");
+
+        final String failureReason;
+
+        Verification(String failureReason) {
+            this.failureReason = failureReason;
+        }
+    }
+
+    Verification save(String bucket, String key, ScriptUpload script) {
+        try {
+            var existing = verify(bucket, key, script);
+            if (existing != Verification.MISSING) return existing;
+            try {
+                client.putObject(b -> b.bucket(bucket).key(key).ifNoneMatch("*"), RequestBody.fromFile(script.path()));
+            } catch (SdkException uncertain) {
+                // 并发提交或写入响应丢失时，仍以原键读回的实际内容为准，不自动重发 PUT。
+            }
+            return verify(bucket, key, script);
+        } catch (SdkException e) {
+            return Verification.UNAVAILABLE;
+        }
+    }
+
+    private Verification verify(String bucket, String key, ScriptUpload script) {
+        var request = GetObjectRequest.builder().bucket(bucket).key(key).build();
+        try {
+            return client.getObject(request, (response, body) -> {
+                if (response.contentLength() != null && response.contentLength() != script.sizeBytes()) {
+                    return Verification.MISMATCH;
+                }
+                var digest = ScriptUpload.digest();
+                long size = new DigestInputStream(body, digest).transferTo(OutputStream.nullOutputStream());
+                return size == script.sizeBytes() && HexFormat.of().formatHex(digest.digest()).equals(script.sha256())
+                        ? Verification.MATCH : Verification.MISMATCH;
+            });
+        } catch (S3Exception e) {
+            if (e.statusCode() == 404) return Verification.MISSING;
+            throw e;
+        }
+    }
+
+    @PreDestroy
+    void close() {
+        client.close();
+    }
+}
