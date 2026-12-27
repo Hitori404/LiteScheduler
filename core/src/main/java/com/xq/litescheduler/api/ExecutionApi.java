@@ -1,6 +1,6 @@
 package com.xq.litescheduler.api;
 
-import com.xq.litescheduler.executor.ExecutionTransaction;
+import com.xq.litescheduler.execution.BusinessRetry;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -71,8 +71,8 @@ public class ExecutionApi {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请提供正整数 expectedAttempt");
         }
         ExecutionView current = Read(executionId, true);
-        if (!"RETRY_WAIT".equals(current.status()) || current.currentAttempt() != expected.intValue()
-                || current.currentAttempt() >= ExecutionTransaction.maxAttempts || current.nextRetryTime() == null) {
+        if (current.currentAttempt() != expected.intValue()
+                || BusinessRetry.NextAttempt(current.status(), current.currentAttempt(), current.nextRetryTime()).isEmpty()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "执行状态或尝试编号已变化，请重新查询");
         }
         jdbcClient.sql("""

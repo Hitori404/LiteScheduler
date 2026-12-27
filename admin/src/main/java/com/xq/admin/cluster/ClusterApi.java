@@ -62,6 +62,11 @@ class ClusterApi {
                 Thread::startVirtualThread);
     }
 
+    @GetMapping("/cluster/writable")
+    Map<String, Boolean> writable() {
+        return Map.of("writable", compose.configured() && probes.readyInstances().findFirst().isPresent());
+    }
+
     @GetMapping("/cluster")
     Cluster cluster() {
         var runtime = observations(true);

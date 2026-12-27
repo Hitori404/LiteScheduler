@@ -21,6 +21,12 @@
 - 默认启动 A、B。节点页可启停预配置实例，观察 Leader、租约及 16 个分片交接。保留最后一个可用实例。重启会生成新的节点编号。
 - 隔离压测单独创建集群，仍会占用宿主机资源。超时至少比到期窗口多 2 秒。当前集群压测与普通任务共享资源，每批最多 500 个计划，建议小规模起步。结束后等待已生成的执行完成并核对报告。保存报告且投递等条件通过后才可手动清理本批明细，清理不可撤销，报告保留。缺测指标不能按零解读。
 
+## 执行记录与故障恢复
+
+- **单计划翻页。** 只按计划编号查询并包含全部执行时，控制台优先请求 `GET /api/scheduler/jobs/{jobId}/executions`。实例不可用时，控制台改用 `GET /api/jobs/{jobId}/executions`，由 Admin 通过只读账号续查。两者都按执行编号倒序，使用 `limit` 和上一页末项 `beforeExecutionId`。例如末项是 81，即使新增了执行 101，下一页仍从小于 81 的记录开始。带状态、时间等筛选的列表继续由 `GET /api/executions` 分页。
+- **可写状态。** 任务页和执行记录页通过 `GET /api/cluster/writable` 查询是否有就绪实例。Admin 找到首个就绪实例便停止探测，无需调用 Docker 或汇总执行器历史。提交前网关重新选点，写请求响应丢失时不自动重发。停止实例仍需单独核对节点身份和其他可用实例。
+- **业务重试。** [BusinessRetry](core/src/main/java/com/xq/litescheduler/execution/BusinessRetry.java) 统一判断失败后是否仍有尝试机会。立即重试校验用户看到的尝试编号，只提前下次重试时间。[恢复控制器](core/src/main/java/com/xq/litescheduler/controller/RecoveryTransaction.java) 在事务中复核分片任期、当前尝试与到期时间，再一起提交递增的尝试编号和新的待发消息。
+
 ## 开发与验证
 
 根目录的 [父 POM](pom.xml) 统一管理 Java 21、Spring Boot 和依赖版本。两个模块分别打包为可独立启动的 Spring Boot 应用。

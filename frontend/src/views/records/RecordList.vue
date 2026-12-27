@@ -2,10 +2,10 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Clock3, Inbox, RefreshCw } from 'lucide-vue-next'
-import { ApiError, get } from '@/api/http'
 import { formatTime } from '@/utils/time'
-import { useQuery } from '@/composables/useQuery'
-import { first, validId, values, messagesFor, type Execution, type Message, type Page } from './records'
+import { useSchedulerAvailability } from '@/composables/useSchedulerAvailability'
+import { first, validId, messagesFor, type Execution, type Message } from './records'
+import { useRecordPage } from './useRecordPage'
 import RecordFilters from './RecordFilters.vue'
 import ExecutionDetail from './ExecutionDetail.vue'
 import RecordStatus from './RecordStatus.vue'
@@ -18,42 +18,14 @@ const messages = props.kind === 'messages'
 const failures = props.kind === 'failures'
 const route = useRoute()
 const router = useRouter()
-const size = 20
-const failureStatus = computed(() => first(route.query, 'status') === 'FAILED' ? 'FAILED' : 'RETRY_WAIT')
 function switchFailure(status: string) {
   router.push({ query: { ...route.query, status, page: undefined, detail: 'closed' } })
 }
-const page = computed(() => Math.max(1, parseInt(first(route.query, 'page')) || 1))
-const params = computed(() => {
-  const q = route.query
-  const keys = messages ? ['messageId', 'attemptNo'] : ['jobId', 'executorId']
-  const filters = Object.fromEntries([...keys, 'executionId', 'from', 'to', 'batchId']
-    .filter(k => first(q, k)).map(k => [k, first(q, k)]))
-  return { ...filters, status: failures ? [failureStatus.value] : values(q, 'status'), page: page.value, size,
-    includeBenchmarks: messages ? undefined : first(q, 'includeBenchmarks') === 'true' }
-})
-const cluster = messages ? undefined : useQuery(signal => get<{ writable: boolean }>('/api/cluster', {}, signal), 3000)
-const writable = computed(() => cluster?.data.value?.writable === true && !cluster.error.value)
-const offline = computed(() => cluster?.data.value?.writable === false)
-const cursors = computed(() => values(route.query, 'cursor'))
-async function list(signal: AbortSignal): Promise<Page<Execution | Message>> {
-  const q = params.value
-  if (messages) return get('/api/messages', q, signal)
-  const jobId = first(route.query, 'jobId')
-  const scoped = ['executionId', 'executorId', 'batchId', 'from', 'to'].some(k => first(route.query, k))
-  if (validId(jobId) && !q.status.length && q.includeBenchmarks && !scoped &&
-      cursors.value.length === page.value - 1 && !offline.value) {
-    try {
-      const items = await get<Execution[]>('/api/scheduler/jobs/' + jobId + '/executions',
-        { limit: size, beforeExecutionId: cursors.value.at(-1) }, signal)
-      return { items }
-    } catch (err) {
-      if (signal.aborted || (err instanceof ApiError && [400, 404].includes(err.status))) throw err
-    }
-  }
-  return get('/api/executions', q, signal)
-}
-const { data, loading, error, updatedAt, refresh } = useQuery(list, 3000, () => JSON.stringify([params.value, cursors.value]))
+const availability = messages ? undefined : useSchedulerAvailability(3000)
+const writable = availability?.writable
+const offline = computed(() => writable?.value === false)
+const { data, loading, error, updatedAt, refresh, page, lastPage, flip, failureStatus } =
+  useRecordPage(props.kind, offline)
 const drawer = ref<InstanceType<typeof ExecutionDetail>>()
 const dialog = ref<InstanceType<typeof ExecutionConfirm>>()
 const notice = ref('')
@@ -85,15 +57,6 @@ function returnTo(id: string) {
   }
   return { path: '/executions', query: { executionId: id } }
 }
-const lastPage = computed(() => !data.value || (data.value.total == null
-  ? data.value.items.length < size : page.value * size >= data.value.total))
-
-function flip(step: number) {
-  const cursor = [...cursors.value]
-  if (step < 0) cursor.pop()
-  else if (data.value && data.value.total == null) cursor.push(data.value.items.at(-1)!.executionId)
-  router.push({ query: { ...route.query, cursor: cursor.length ? cursor : undefined, page: String(page.value + step) } })
-}
 </script>
 
 <template>
@@ -104,7 +67,7 @@ function flip(step: number) {
           :aria-pressed="failureStatus === code" :type="failureStatus === code ? 'primary' : 'default'"
           @click="switchFailure(code)">{{ name }}</el-button>
       </el-button-group>
-      <span class="muted">{{ failureStatus === 'FAILED' ? '已结束，仅可查看历史' : '含首次执行，最多尝试 3 次' }}</span>
+      <span class="muted">{{ failureStatus === 'FAILED' ? '已结束，仅可查看历史' : '立即重试只会提前下次重试时间' }}</span>
     </div>
     <RecordFilters :kind="kind" />
     <el-alert v-if="notice" :title="notice" :type="failed ? 'error' : 'success'" show-icon @close="notice = ''" />
@@ -117,7 +80,7 @@ function flip(step: number) {
         </div>
       </div>
       <p v-if="messages" class="note">发布确认仅表示消息系统已接收。消费确认与业务结果需另行核实。消息重发沿用原编号，业务重试会生成新消息。</p>
-      <p v-else-if="offline || cluster?.error.value" class="note">{{ offline ? '无可写调度实例' : '实例状态未采集' }}，仅可查看历史记录。</p>
+      <p v-else-if="offline || availability?.error.value" class="note">{{ offline ? '无可写调度实例' : '实例状态未采集' }}，仅可查看历史记录。</p>
       <div v-if="error" role="alert">{{ data ? '数据已过期 · ' : '' }}{{ error }}
         <el-button link type="primary" @click="refresh()">重新加载</el-button>
       </div>

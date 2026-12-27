@@ -3,11 +3,11 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Copy, Plus, RefreshCw, Search } from 'lucide-vue-next'
 import { ElMessage } from 'element-plus'
-import { get } from '@/api/http'
+import { useSchedulerAvailability } from '@/composables/useSchedulerAvailability'
 import { useQuery } from '@/composables/useQuery'
 import { inspectCron } from '@/utils/cron'
 import { formatTime } from '@/utils/time'
-import { type Action, type Job, type Cluster, listJobs, size } from './jobs'
+import { type Action, type Job, listJobs, size } from './jobs'
 import JobDrawer from './JobDrawer.vue'
 
 const route = useRoute()
@@ -25,9 +25,7 @@ const cursors = computed(() => String(route.query.cursors || '').split(',').filt
 const hasFilters = computed(() => Object.values(filters.value).some(Boolean))
 const { data, loading, error, updatedAt, refresh } = useQuery(
   signal => listJobs(filters.value, page.value, cursors.value.at(-1), signal), 0, () => route.fullPath)
-const cluster = useQuery(signal => get<Cluster>('/api/cluster', undefined, signal))
-const offline = computed(() => cluster.data.value?.writable === false ||
-  (cluster.data.value?.writable == null && cluster.data.value?.instances?.every(i => i.ready === false || i.reachable === false)))
+const { writable, error: availabilityError, refresh: checkAvailability } = useSchedulerAvailability()
 const more = computed(() => data.value && (data.value.total == null ? data.value.items.length === size : page.value * size < data.value.total))
 
 watch(() => route.fullPath, () => {
@@ -40,7 +38,7 @@ watch(() => route.fullPath, () => {
 
 function reload() {
   void refresh()
-  void cluster.refresh()
+  void checkAvailability()
 }
 
 function search() {
@@ -97,10 +95,10 @@ async function copy(id: string) {
         <el-button type="primary" :icon="Plus" class="new" @click="action={mode:'create'}">新建任务</el-button>
       </form>
     </section>
-    <JobDrawer v-if="action" :action="action" :offline="offline" @close="action=undefined"
+    <JobDrawer v-if="action" :action="action" :offline="!writable" @close="action=undefined"
                @saved="saved=$event; action=undefined; reload()" @refresh="reload" />
-    <el-alert v-if="offline" type="warning" :closable="false">暂无可写调度实例，可准备草稿。<router-link to="/cluster/schedulers">查看调度器节点</router-link></el-alert>
-    <el-alert v-else-if="cluster.error.value" type="warning" :closable="false">调度实例可写状态暂不可用 · {{ cluster.error.value }}</el-alert>
+    <el-alert v-if="writable === false" type="warning" :closable="false">暂无可写调度实例，可准备草稿。<router-link to="/cluster/schedulers">查看调度器节点</router-link></el-alert>
+    <el-alert v-else-if="availabilityError" type="warning" :closable="false">调度实例可写状态暂不可用 · {{ availabilityError }}</el-alert>
     <el-alert v-if="saved" type="success" @close="saved=undefined">
       已保存 #{{ saved.jobId }} · {{ saved.jobName }} · {{ saved.enabled ? '已启用 · 下次触发时间' : '已暂停 · 暂停前计划时间' }}
       {{ formatTime(saved.nextFireTime) }} · 版本 {{ saved.version }}
@@ -133,8 +131,8 @@ async function copy(id: string) {
                 <td><small v-if="!row.enabled">暂停前计划时间</small>{{ formatTime(row.nextFireTime) }}</td>
                 <td>{{ row.version }}</td>
                 <td>
-                  <el-button link type="primary" :disabled="offline" @click="action={mode:'edit',job:row}">{{ row.batchId ? '改名' : '编辑' }}</el-button>
-                  <el-button link type="primary" :disabled="offline || !!row.batchId" @click="action={mode:row.enabled?'pause':'resume',job:row}">{{ row.enabled ? '暂停' : '恢复' }}</el-button>
+                  <el-button link type="primary" :disabled="!writable" @click="action={mode:'edit',job:row}">{{ row.batchId ? '改名' : '编辑' }}</el-button>
+                  <el-button link type="primary" :disabled="!writable || !!row.batchId" @click="action={mode:row.enabled?'pause':'resume',job:row}">{{ row.enabled ? '暂停' : '恢复' }}</el-button>
                   <el-button link type="primary" @click="history(row)">查看历史</el-button>
                 </td>
               </tr>

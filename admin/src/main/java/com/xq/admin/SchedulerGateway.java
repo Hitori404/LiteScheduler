@@ -1,6 +1,6 @@
 package com.xq.admin;
 
-import org.springframework.beans.factory.annotation.Autowired;
+import com.xq.admin.cluster.InstanceProbes;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Component;
@@ -16,7 +16,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
-import java.util.List;
 
 import static org.springframework.http.HttpStatus.*;
 
@@ -24,21 +23,16 @@ import static org.springframework.http.HttpStatus.*;
 public class SchedulerGateway {
     private final ObjectMapper json;
     private final String token;
-    private final List<Integer> ports;
+    private final InstanceProbes probes;
     private final HttpClient client = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
             .proxy(ProxySelector.of(null))
             .connectTimeout(Duration.ofMillis(600)).build();
 
-    @Autowired
-    public SchedulerGateway(ObjectMapper json, @Value("${console.token:}") String token) {
-        this(json, token, List.of(8081, 8082, 8083, 8084, 8085));
-    }
-
-    SchedulerGateway(ObjectMapper json, String token, List<Integer> ports) {
+    public SchedulerGateway(ObjectMapper json, @Value("${console.token:}") String token, InstanceProbes probes) {
         this.json = json;
         this.token = token;
-        this.ports = ports;
+        this.probes = probes;
     }
 
     /** 内部接口专用。路径由服务端构造，不接受浏览器指定的转发目标或请求头。 */
@@ -50,12 +44,9 @@ public class SchedulerGateway {
     }
 
     JsonNode send(String method, String path, Object body, boolean internal) {
-        for (int port : ports) {
-            String base = "http://127.0.0.1:" + port;
-            if (!ready(base)) {
-                continue;
-            }
-            var request = HttpRequest.newBuilder(URI.create(base + path))
+        var candidates = probes.readyInstances().iterator();
+        while (candidates.hasNext()) {
+            var request = HttpRequest.newBuilder(URI.create(candidates.next() + path))
                     .timeout(Duration.ofSeconds(internal ? 24 : 6));
             if (internal) {
                 request.header("X-Admin-Token", token);
@@ -84,21 +75,10 @@ public class SchedulerGateway {
                 }
             }
         }
-        throw new ResponseStatusException(SERVICE_UNAVAILABLE, "暂无就绪的调度实例，请检查集群状态");
-    }
-
-    private boolean ready(String base) {
-        var request = HttpRequest.newBuilder(URI.create(base + "/ready"))
-                .timeout(Duration.ofMillis(900)).build();
-        try {
-            var response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
-            return response.statusCode() == 200 && json.readTree(response.body()).path("nodeId").isString();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        if (Thread.currentThread().isInterrupted()) {
             throw new ResponseStatusException(SERVICE_UNAVAILABLE, "就绪检查已中断");
-        } catch (IOException | JacksonException e) {
-            return false;
         }
+        throw new ResponseStatusException(SERVICE_UNAVAILABLE, "暂无就绪的调度实例，请检查集群状态");
     }
 
     private String errorDetail(HttpResponse<byte[]> response) {

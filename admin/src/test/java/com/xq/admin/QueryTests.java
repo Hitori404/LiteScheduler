@@ -54,6 +54,35 @@ class QueryTests {
     }
 
     @Test
+    void historyContinuesByExecutionIdWhenNewRowsArrive() throws Exception {
+        String history = "/api/jobs/1/executions?limit=1";
+        read(history).andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].executionId").value(42))
+                .andExpect(jsonPath("$[0].scheduledTime").value("2026-12-20T16:00:00Z"));
+        jdbc.sql("""
+                INSERT INTO job_execution VALUES
+                    (9007199254740993, 1, '新名称', '2026-12-19 16:00:00', 'WAITING', 1, NULL)
+                """).update();
+        read(history).andExpect(jsonPath("$[0].executionId").value(9007199254740993L));
+        read(history + "&beforeExecutionId=9007199254740993").andExpect(jsonPath("$[0].executionId").value(42));
+        read(history + "&beforeExecutionId=42").andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].executionId").value(41))
+                .andExpect(jsonPath("$[0].jobName").value("旧名称"))
+                .andExpect(jsonPath("$[0].nextRetryTime").value("2026-12-20T16:05:00.000000Z"));
+        read(history + "&beforeExecutionId=41").andExpect(jsonPath("$").isEmpty());
+    }
+
+    @Test
+    void historyValidatesLimitsAndDistinguishesEmptyFromMissingPlans() throws Exception {
+        read("/api/jobs/3/executions").andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
+        read("/api/jobs/99/executions").andExpect(status().isNotFound());
+        read("/api/jobs/0/executions").andExpect(status().isBadRequest());
+        read("/api/jobs/1/executions?limit=101").andExpect(status().isBadRequest());
+        read("/api/jobs/1/executions?limit=0").andExpect(status().isBadRequest());
+        read("/api/jobs/1/executions?beforeExecutionId=0").andExpect(status().isBadRequest());
+    }
+
+    @Test
     void overviewAndDrilldownUseTheSameHalfOpenShanghaiDay() throws Exception {
         String range = "?from=2026-12-20T16:00:00Z&to=2026-12-20T16:02:00Z";
         read("/api/overview" + range + "&bucket=minute")

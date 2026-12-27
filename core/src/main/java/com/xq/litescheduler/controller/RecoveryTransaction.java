@@ -1,5 +1,6 @@
 package com.xq.litescheduler.controller;
 
+import com.xq.litescheduler.execution.BusinessRetry;
 import com.xq.litescheduler.executor.ExecutionTransaction;
 import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardLease;
@@ -8,6 +9,10 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDateTime;
+import java.util.Optional;
+import java.util.OptionalInt;
 
 /** 每条恢复记录独立提交，统一按分片、执行、尝试的顺序加锁。 */
 @Component
@@ -30,7 +35,8 @@ public class RecoveryTransaction {
     /** 按分片授权 shard 和扫描快照 candidate 结束过期尝试。被占用或已变化时返回 false。 */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Timeout(ShardLease shard, RecoveryCandidate candidate) {
-        if (!LockExecution(shard, candidate, "RUNNING")) {
+        Optional<LockedExecution> current = LockExecution(shard, candidate);
+        if (current.isEmpty() || !"RUNNING".equals(current.get().status())) {
             return false;
         }
         boolean unfinished = jdbcClient.sql("""
@@ -44,32 +50,37 @@ public class RecoveryTransaction {
     /** 按分片授权 shard 和扫描快照 candidate 安排重试。取消、未到期或失去授权返回 false，插入失败回滚。 */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Retry(ShardLease shard, RecoveryCandidate candidate) {
-        if (!LockExecution(shard, candidate, "RETRY_WAIT")) {
+        Optional<LockedExecution> current = LockExecution(shard, candidate);
+        if (current.isEmpty()) {
+            return false;
+        }
+        OptionalInt next = BusinessRetry.NextAttempt(current.get().status(), candidate.attemptNo(),
+                current.get().nextRetryTime());
+        if (next.isEmpty()) {
             return false;
         }
         int updated = jdbcClient.sql("""
-                UPDATE job_execution SET status = 'WAITING', current_attempt = current_attempt + 1,
-                                         next_retry_time = NULL
-                WHERE execution_id = ? AND shard_id = ? AND status = 'RETRY_WAIT'
-                  AND current_attempt = ? AND current_attempt < ? AND next_retry_time <= UTC_TIMESTAMP(6)
-                """).params(candidate.executionId(), shard.shardId(), candidate.attemptNo(),
-                        ExecutionTransaction.maxAttempts).update();
+                UPDATE job_execution SET status = 'WAITING', current_attempt = ?, next_retry_time = NULL
+                WHERE execution_id = ? AND next_retry_time <= UTC_TIMESTAMP(6)
+                """).params(next.getAsInt(), candidate.executionId()).update();
         if (updated == 0) {
             return false;
         }
-        outbox.Enqueue(candidate.executionId(), candidate.attemptNo() + 1);
+        outbox.Enqueue(candidate.executionId(), next.getAsInt());
         return true;
     }
 
-    /** 先共享锁定分片，再独占执行行，核实扫描的执行、尝试号和目标状态。 */
-    private boolean LockExecution(ShardLease shard, RecoveryCandidate candidate, String status) {
+    private record LockedExecution(String status, LocalDateTime nextRetryTime) {}
+
+    /** 先核对分片任期，再独占仍指向扫描时尝试号的执行行，读取最新状态。 */
+    private Optional<LockedExecution> LockExecution(ShardLease shard, RecoveryCandidate candidate) {
         if (!leases.LockValid(shard)) {
-            return false;
+            return Optional.empty();
         }
         return jdbcClient.sql("""
-                SELECT shard_id = ? AND status = ? AND current_attempt = ?
-                FROM job_execution WHERE execution_id = ? FOR UPDATE SKIP LOCKED
-                """).params(shard.shardId(), status, candidate.attemptNo(), candidate.executionId())
-                .query(Boolean.class).optional().orElse(false);
+                SELECT status, next_retry_time FROM job_execution
+                WHERE execution_id = ? AND shard_id = ? AND current_attempt = ? FOR UPDATE SKIP LOCKED
+                """).params(candidate.executionId(), shard.shardId(), candidate.attemptNo())
+                .query(LockedExecution.class).optional();
     }
 }

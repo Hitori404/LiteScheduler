@@ -50,6 +50,32 @@ class QueryApi {
         return page("SELECT j.*, b.batch_id ", JOBS, " ORDER BY j.job_id", params, page, size, Job.class);
     }
 
+    record HistoryEntry(long executionId, long jobId, String jobName,
+                        @JsonFormat(pattern = SECONDS) LocalDateTime scheduledTime,
+                        String status, int currentAttempt,
+                        @JsonFormat(pattern = MICROS) LocalDateTime nextRetryTime) {}
+
+    // 单计划历史沿用调度实例的编号游标，切换来源时不换成按时间排序的页码。
+    @GetMapping("/jobs/{jobId}/executions")
+    List<HistoryEntry> history(@PathVariable long jobId, @RequestParam(defaultValue = "20") int limit,
+                               @RequestParam(required = false) Long beforeExecutionId) {
+        if (limit < 1 || limit > 100) {
+            throw new ResponseStatusException(BAD_REQUEST, "每页 1 至 100 条记录");
+        }
+        positive(beforeExecutionId);
+        if (!jdbc.sql("SELECT EXISTS(SELECT 1 FROM scheduler_job WHERE job_id = ?)")
+                .param(positive(jobId)).query(Boolean.class).single()) {
+            throw new ResponseStatusException(NOT_FOUND, "计划不存在");
+        }
+        return jdbc.sql("""
+                SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, next_retry_time
+                FROM job_execution
+                WHERE job_id = :job AND (:before IS NULL OR execution_id < :before)
+                ORDER BY execution_id DESC LIMIT :limit
+                """).param("job", jobId).param("before", beforeExecutionId).param("limit", limit)
+                .query(HistoryEntry.class).list();
+    }
+
     private static final String EXECUTION_FIELDS = """
             SELECT e.execution_id, e.job_id, e.job_name, e.scheduled_time, e.status,
                    e.current_attempt, e.next_retry_time, b.batch_id,

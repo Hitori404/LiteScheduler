@@ -20,6 +20,9 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Transactional;
 
+import javax.sql.DataSource;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -150,6 +153,59 @@ class RecoveryTests {
         assertThat(executionApi.Get(42).attempts()).hasSize(1);
         assertThat(jdbcClient.sql("SELECT COUNT(*) FROM job_outbox WHERE execution_id = 42")
                 .query(Integer.class).single()).isOne();
+    }
+
+    /** 候选扫描后，尝试号、允许重试时间或剩余机会发生变化都不能安排新消息。 */
+    @Test
+    void RecheckAttemptAndDeadlineBeforeRetrying() {
+        ShardLease shard = leases.Owned().get(3);
+        jdbcClient.sql("""
+                UPDATE job_execution SET status = 'RETRY_WAIT', current_attempt = 2, next_retry_time = UTC_DATE()
+                WHERE execution_id = 42
+                """).update();
+        LocalDateTime due = executionApi.Get(42).execution().nextRetryTime();
+        assertThat(recovery.Retry(shard, new RecoveryCandidate(42, 1, due))).isFalse();
+        jdbcClient.sql("""
+                UPDATE job_execution SET next_retry_time = UTC_TIMESTAMP(6) + INTERVAL 1 DAY WHERE execution_id = 42
+                """).update();
+        assertThat(recovery.Retry(shard, new RecoveryCandidate(42, 2, due))).isFalse();
+        jdbcClient.sql("""
+                UPDATE job_execution SET current_attempt = 3, next_retry_time = UTC_DATE() WHERE execution_id = 42
+                """).update();
+        assertThat(recovery.Retry(shard, new RecoveryCandidate(42, 3, due))).isFalse();
+        assertThat(Status()).isEqualTo("RETRY_WAIT");
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM job_outbox WHERE execution_id = 42")
+                .query(Integer.class).single()).isOne();
+    }
+
+    /** 独立连接占用一条执行时，恢复事务跳过它，同分片的其他执行仍可重试。 */
+    @Test
+    void SkipLockedExecutionAndRetryAnother(@Autowired DataSource dataSource) throws SQLException {
+        ShardLease shard = leases.Owned().get(3);
+        jdbcClient.sql("""
+                UPDATE job_execution SET status = 'RETRY_WAIT', next_retry_time = UTC_DATE() WHERE execution_id = 42
+                """).update();
+        LocalDateTime due = executionApi.Get(42).execution().nextRetryTime();
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try (var statement = connection.prepareStatement("""
+                    INSERT INTO job_execution (execution_id, job_id, job_name, scheduled_time, status,
+                                               current_attempt, shard_id, created_at, next_retry_time)
+                    VALUES (43, 2, '占用中', UTC_DATE(), 'RETRY_WAIT', 1, 3, UTC_TIMESTAMP(), UTC_DATE())
+                    """)) {
+                statement.executeUpdate();
+                assertThat(recovery.Retry(shard, new RecoveryCandidate(43, 1, due))).isFalse();
+                assertThat(recovery.Retry(shard, new RecoveryCandidate(42, 1, due))).isTrue();
+            } finally {
+                connection.rollback();
+            }
+        }
+        assertThat(jdbcClient.sql("""
+                SELECT COUNT(*) FROM job_execution e JOIN job_outbox o
+                  ON e.execution_id = o.execution_id AND e.current_attempt = o.attempt_no
+                WHERE e.execution_id = 42 AND e.status = 'WAITING' AND e.current_attempt = 2
+                  AND e.next_retry_time IS NULL AND o.status = 'PENDING'
+                """).query(Integer.class).single()).isOne();
     }
 
     /** 取消排队执行后，即使原消息被重新投递也不得启动业务。 */

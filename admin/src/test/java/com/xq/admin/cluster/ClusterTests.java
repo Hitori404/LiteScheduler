@@ -18,6 +18,8 @@ class ClusterTests {
 
     @Test
     void unconfiguredDockerAndOfflineDatabaseExposeGapsWithoutEnablingActions() throws Exception {
+        http.perform(get("/api/cluster/writable").header("Host", "localhost:8090"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.writable").value(false));
         http.perform(get("/api/cluster").header("Host", "localhost:8090"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.databaseAvailable").value(false))
                 .andExpect(jsonPath("$.dockerAvailable").value(false))

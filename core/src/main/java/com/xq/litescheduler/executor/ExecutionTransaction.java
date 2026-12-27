@@ -1,5 +1,6 @@
 package com.xq.litescheduler.executor;
 
+import com.xq.litescheduler.execution.BusinessRetry;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -14,19 +15,16 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 
 /** 在 MySQL 短事务中领取执行尝试，实例重启时重新生成执行器编号。 */
 @Component
 public class ExecutionTransaction {
 
-    public static final int maxAttempts = 3;
-
     private final JdbcClient jdbcClient;
     private final String executorId = UUID.randomUUID().toString();
     private final int leaseSeconds;
     private final int maxRunSeconds;
-    private final int retryBaseSeconds;
+    private final BusinessRetry retry;
 
     /**
      * 设置事务客户端和执行租约参数。
@@ -40,13 +38,13 @@ public class ExecutionTransaction {
                                 @Value("${litescheduler.executor.lease-seconds:30}") int leaseSeconds,
                                 @Value("${litescheduler.executor.max-run-seconds:300}") int maxRunSeconds,
                                 @Value("${litescheduler.executor.retry-base-seconds:5}") int retryBaseSeconds) {
-        if (leaseSeconds <= 0 || maxRunSeconds <= 0 || retryBaseSeconds <= 0) {
-            throw new IllegalArgumentException("执行租约、最长运行时间和业务重试基础间隔必须为正数");
+        if (leaseSeconds <= 0 || maxRunSeconds <= 0) {
+            throw new IllegalArgumentException("执行租约和最长运行时间必须为正数");
         }
         this.jdbcClient = jdbcClient;
         this.leaseSeconds = leaseSeconds;
         this.maxRunSeconds = maxRunSeconds;
-        this.retryBaseSeconds = retryBaseSeconds;
+        this.retry = new BusinessRetry(retryBaseSeconds);
     }
 
     public String ExecutorId() {
@@ -230,21 +228,8 @@ public class ExecutionTransaction {
 
     /** 按执行编号、尝试号、失败原因和超时标记结束已锁定的尝试，返回是否成功写回。 */
     private boolean Complete(long executionId, int attemptNo, Throwable failure, boolean timedOut) {
-        String attemptResult = "SUCCESS";
-        String executionStatus = "SUCCESS";
-        Long retryDelayMicros = null;
-        String error = null;
-        if (failure != null) {
-            attemptResult = "FAILED";
-            error = failure.toString();
-            if (failure instanceof IllegalArgumentException || attemptNo >= maxAttempts) {
-                executionStatus = "FAILED";
-            } else {
-                executionStatus = "RETRY_WAIT";
-                int jitterMillis = ThreadLocalRandom.current().nextInt(1, 501);
-                retryDelayMicros = retryBaseSeconds * 1_000_000L * attemptNo + jitterMillis * 1000L;
-            }
-        }
+        BusinessRetry.Outcome outcome = retry.AfterAttempt(attemptNo, failure);
+        String error = failure == null ? null : failure.toString();
         String leaseCondition = "lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)";
         if (timedOut) {
             leaseCondition = "lease_until <= UTC_TIMESTAMP(6)";
@@ -252,7 +237,7 @@ public class ExecutionTransaction {
         int finished = jdbcClient.sql("""
                 UPDATE job_attempt SET finished_at = UTC_TIMESTAMP(6), result = ?, error_message = LEFT(?, 512)
                 WHERE execution_id = ? AND attempt_no = ? AND finished_at IS NULL AND
-                """ + leaseCondition).params(attemptResult, error, executionId, attemptNo).update();
+                """ + leaseCondition).params(outcome.attemptResult(), error, executionId, attemptNo).update();
         if (finished == 0) {
             return false;
         }
@@ -261,7 +246,7 @@ public class ExecutionTransaction {
                   ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
                 SET e.status = ?, e.next_retry_time = TIMESTAMPADD(MICROSECOND, ?, a.finished_at)
                 WHERE e.execution_id = ? AND e.status = 'RUNNING' AND e.current_attempt = ?
-                """).params(executionStatus, retryDelayMicros, executionId, attemptNo).update();
+                """).params(outcome.executionStatus(), outcome.retryDelayMicros(), executionId, attemptNo).update();
         if (updated != 1) {
             throw new IllegalStateException("执行状态写回失败，回滚本次尝试结果");
         }

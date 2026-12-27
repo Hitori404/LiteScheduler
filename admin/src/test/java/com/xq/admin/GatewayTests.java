@@ -1,6 +1,7 @@
 package com.xq.admin;
 
 import com.sun.net.httpserver.HttpServer;
+import com.xq.admin.cluster.InstanceProbes;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -20,19 +22,22 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class GatewayTests {
     private HttpServer scheduler;
     private MockMvc http;
+    private final ConcurrentLinkedQueue<Integer> readiness = new ConcurrentLinkedQueue<>();
 
     @BeforeEach
     void start() throws Exception {
         scheduler = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         scheduler.createContext("/ready", exchange -> {
             byte[] response = "{\"nodeId\":\"a\",\"queue\":\"demo\"}".getBytes();
-            exchange.sendResponseHeaders(200, response.length);
+            Integer code = readiness.poll();
+            exchange.sendResponseHeaders(code == null ? 200 : code, response.length);
             exchange.getResponseBody().write(response);
             exchange.close();
         });
         scheduler.start();
         int port = scheduler.getAddress().getPort();
-        var gateway = new SchedulerGateway(new ObjectMapper(), "test-token", List.of(port, port));
+        var json = new ObjectMapper();
+        var gateway = new SchedulerGateway(json, "test-token", new InstanceProbes(json, List.of(port, port)));
         http = MockMvcBuilders.standaloneSetup(new SchedulerApi(gateway))
                 .setControllerAdvice(new AdminErrors()).build();
     }
@@ -59,6 +64,25 @@ class GatewayTests {
                 .andExpect(status().isOk()).andExpect(jsonPath("$[0].executionId").value(100));
         http.perform(get("/api/scheduler/ready")).andExpect(status().isNotFound());
         http.perform(post("/api/scheduler/executions/42/retry-now")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void writesSkipUnavailableCandidatesAndRecheckReadinessEveryTime() throws Exception {
+        readiness.addAll(List.of(503, 200, 503, 503));
+        var created = new AtomicInteger();
+        scheduler.createContext("/jobs", exchange -> {
+            created.incrementAndGet();
+            byte[] data = "{\"jobId\":7}".getBytes();
+            exchange.sendResponseHeaders(201, data.length);
+            exchange.getResponseBody().write(data);
+            exchange.close();
+        });
+        http.perform(post("/api/scheduler/jobs").contentType("application/json").content("{}"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.jobId").value(7));
+        http.perform(post("/api/scheduler/jobs").contentType("application/json").content("{}"))
+                .andExpect(status().isServiceUnavailable());
+        assertThat(readiness).isEmpty();
+        assertThat(created).hasValue(1);
     }
 
     @Test

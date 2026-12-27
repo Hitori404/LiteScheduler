@@ -10,10 +10,6 @@ export interface Job {
   batchId?: string
   shardId?: number
 }
-export interface Cluster {
-  writable?: boolean
-  instances?: { reachable?: boolean, ready?: boolean }[]
-}
 export type Action = { mode: 'edit' | 'pause' | 'resume', job: Job } | { mode: 'create', cron?: string }
 
 export const endpoint = '/api/scheduler/jobs'
