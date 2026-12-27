@@ -1,0 +1,7 @@
+interface:
+  display_name: "逐条执行 GitHub 子任务"
+  short_description: "检查人工审批、前置依赖和在审 PR，每次仅执行一个子任务"
+  default_prompt: "使用 $execute-next #10 --dry-run 预览下一条已获批准且依赖已合并的子任务。"
+
+policy:
+  allow_implicit_invocation: false
