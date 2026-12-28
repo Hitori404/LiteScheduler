@@ -1,6 +1,6 @@
 import { defineComponent, h, type Component } from 'vue'
 import { createRouter, createWebHashHistory, RouterLink } from 'vue-router'
-import { LayoutDashboard, CalendarClock, ScrollText, Network, Activity, Gauge } from 'lucide-vue-next'
+import { LayoutDashboard, CalendarClock, FolderCode, ScrollText, Network, Activity, Gauge } from 'lucide-vue-next'
 
 function page(title: string, path: string, view: string) {
   return { title, path, view }
@@ -13,6 +13,9 @@ export const groups = [
   { name: '任务管理', icon: CalendarClock, pages: [
     page('任务列表', '/jobs', 'jobs/Jobs'),
     page('Cron 表达式配置', '/cron', 'jobs/Cron')
+  ] },
+  { name: '资源中心', icon: FolderCode, pages: [
+    page('资源中心', '/resources', 'resources/Resources')
   ] },
   { name: '调度记录', icon: ScrollText, pages: [
     page('执行记录', '/executions', 'records/Executions'),

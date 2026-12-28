@@ -6,12 +6,14 @@ import { get, ApiError } from '@/api/http'
 import { useQuery } from '@/composables/useQuery'
 import { formatTime } from '@/utils/time'
 import { messagesFor, type Execution, type Attempt, type Page, type Message } from './records'
+import AttemptFiles from './AttemptFiles.vue'
+import type { AttemptOutput } from './records'
 import RecordStatus from './RecordStatus.vue'
 
 const props = defineProps<{ id: string; offline: boolean }>()
 defineEmits<{ close: [] }>()
 const route = useRoute()
-type Snapshot = Execution & { attempts: Attempt[] }
+type Snapshot = Execution & { attempts: Attempt[]; outputs?: AttemptOutput[] }
 
 async function read(signal: AbortSignal) {
   const path = '/executions/' + props.id
@@ -30,7 +32,8 @@ async function read(signal: AbortSignal) {
 const interval = ref(3000)
 const { data, loading, updatedAt, error, refresh } = useQuery(read, () => interval.value)
 watch(data, row => {
-  if (row && ['SUCCESS', 'CANCELLED', 'FAILED'].includes(row.status)) interval.value = 0
+  const transferring = row?.outputs?.some(out => out.collecting || out.files.some(file => file.status === 'PENDING'))
+  interval.value = row && ['SUCCESS', 'CANCELLED', 'FAILED'].includes(row.status) && !transferring ? 0 : 3000
 })
 const attempts = computed(() => [...(data.value?.attempts || [])].sort((a, b) => a.attemptNo - b.attemptNo))
 const unclaimed = computed(() => data.value && !attempts.value.some(a => a.attemptNo === data.value?.currentAttempt)
@@ -42,6 +45,11 @@ const pending = useQuery(async signal => {
 }, () => unclaimed.value ? interval.value : 0, () => unclaimed.value)
 
 defineExpose({ refresh })
+
+function preciseTime(value?: string | null) {
+  const fraction = value?.match(/\.\d+(?=Z$)/)?.[0] ?? ''
+  return formatTime(value) + fraction
+}
 </script>
 
 <template>
@@ -60,7 +68,14 @@ defineExpose({ refresh })
           <div class="muted">执行快照 · 计划 #{{ data.jobId }}</div>
           <h3>{{ data.jobName }}</h3>
           <dl>
-            <dt>原定触发时间</dt><dd>{{ formatTime(data.scheduledTime) }}</dd>
+            <dt>{{ data.triggerType === 'MANUAL' ? '手动受理时间' : '原定触发时间' }}</dt>
+            <dd>{{ preciseTime(data.triggeredAt ?? data.scheduledTime) }}</dd>
+            <dt>执行方式</dt><dd>{{ data.resourceId ? 'Python 脚本 #' + data.resourceId : '模拟执行' }}</dd>
+            <template v-if="data.resourceId">
+              <dt>固定参数</dt><dd class="arguments">{{ JSON.stringify(data.arguments) }}</dd>
+              <dt>最长运行时间</dt><dd>{{ data.timeoutSeconds }} 秒</dd>
+              <dt>尝试上限</dt><dd>最多 {{ data.maxAttempts }} 次（含首次）</dd>
+            </template>
             <dt>当前尝试</dt><dd>第 {{ data.currentAttempt }} 次</dd>
             <dt>下次重试时间</dt><dd>{{ formatTime(data.nextRetryTime) }}</dd>
           </dl>
@@ -73,13 +88,23 @@ defineExpose({ refresh })
             <router-link :to="messagesFor(id, item.attemptNo, route.fullPath)">查看第 {{ item.attemptNo }} 次消息<ArrowUpRight :size="14" /></router-link>
           </div>
           <dl>
-            <dt>领取时间</dt><dd>{{ formatTime(item.claimedAt) }}</dd>
-            <dt>结束时间</dt><dd>{{ formatTime(item.finishedAt) }}</dd>
+            <dt>领取时间</dt><dd>{{ preciseTime(item.claimedAt) }}</dd>
+            <dt>结束时间</dt><dd>{{ preciseTime(item.finishedAt) }}</dd>
+            <template v-if="item.nodeId"><dt>节点</dt><dd>{{ item.nodeId }}</dd></template>
+            <template v-if="data.resourceId">
+              <dt>尝试总耗时</dt><dd>{{ item.attemptDurationMillis == null ? '—' : item.attemptDurationMillis + ' 毫秒' }}</dd>
+              <dt>程序开始</dt><dd>{{ preciseTime(item.startedAt) }}</dd>
+              <dt>程序结束</dt><dd>{{ preciseTime(item.endedAt) }}</dd>
+              <dt>运行耗时</dt><dd>{{ item.durationMillis == null ? '—' : item.durationMillis + ' 毫秒' }}</dd>
+              <dt>退出码</dt><dd>{{ item.exitCode ?? '—' }}</dd>
+            </template>
             <dt>结果</dt><dd>{{ item.result === 'FAILED' ? '失败' : item.result === 'SUCCESS' ? '成功' : item.result ? '未知状态 ' + item.result : '—' }}</dd>
             <template v-if="item.executorId"><dt>执行器</dt><dd>{{ item.executorId }}</dd></template>
             <template v-if="item.messageId"><dt>消息编号</dt><dd>{{ item.messageId }}</dd></template>
           </dl>
           <p v-if="item.errorMessage" role="alert">{{ item.errorMessage }}</p>
+          <AttemptFiles v-for="output in data.outputs?.filter(o => o.attemptNo === item.attemptNo)"
+            :key="output.attemptNo" :execution="id" :output="output" :offline="offline || !!error" />
         </article>
         <article v-if="unclaimed">
           <b>第 {{ unclaimed }} 次</b>
@@ -105,6 +130,7 @@ h3 { margin:8px 0; font-size:16px }
 dl { display:grid; grid-template-columns:110px minmax(0,1fr); gap:10px; margin:16px 0 0 }
 dt { color:var(--muted) }
 dd { margin:0 }
+.arguments { white-space:pre-wrap }
 article { position:relative; padding:0 0 20px 22px; margin-left:6px; border-left:1px solid var(--line) }
 article::before { content:''; position:absolute; left:-5px; top:4px; width:9px; height:9px; border-radius:50%; background:var(--accent) }
 [role=alert] { color:var(--red); white-space:pre-wrap }

@@ -1,8 +1,22 @@
 package com.xq.litescheduler.executor;
 
 import com.rabbitmq.client.Channel;
+import com.xq.litescheduler.api.ExecutionApi;
+import com.xq.litescheduler.common.exception.BusinessException;
+import com.xq.litescheduler.controller.RecoveryCandidate;
+import com.xq.litescheduler.controller.RecoveryTransaction;
+import com.xq.litescheduler.execution.convert.ExecutionConverterImpl;
+import com.xq.litescheduler.execution.dto.ExecutionRetryDTO;
+import com.xq.litescheduler.execution.service.AttemptOutputService;
+import com.xq.litescheduler.execution.service.impl.ExecutionServiceImpl;
+import com.xq.litescheduler.job.service.JobService;
+import com.xq.litescheduler.leader.ClusterLeases;
+import com.xq.litescheduler.leader.ShardLease;
+import com.xq.litescheduler.messaging.AttemptOutbox;
 import com.xq.litescheduler.messaging.ClaimedMessage;
 import com.xq.litescheduler.messaging.RabbitMessageSender;
+import com.xq.litescheduler.program.AttemptFiles;
+import org.apache.ibatis.annotations.Mapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -11,8 +25,10 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
+import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.amqp.core.AmqpAdmin;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.Queue;
@@ -26,6 +42,7 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import tools.jackson.databind.ObjectMapper;
 
@@ -36,6 +53,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -46,6 +64,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -61,18 +80,29 @@ import static org.mockito.Mockito.when;
 @SpringBootTest(classes = ExecutionTransactionTests.ExecutorConfiguration.class,
         properties = {"litescheduler.executor.retry-base-seconds=10", "litescheduler.executor.lease-seconds=6",
                 "litescheduler.dispatch.queue=executor-test-${random.uuid}",
-                "spring.rabbitmq.listener.simple.auto-startup=false"})
+                "spring.rabbitmq.listener.simple.auto-startup=false", "console.token=executor-test"})
 @EnabledIfSystemProperty(named = "executor.test.mysql", matches = "true")
 class ExecutionTransactionTests {
 
     /** 装配执行器和队列，监听容器由 RabbitMQ 用例手动启停。 */
     @EnableAutoConfiguration
-    @Import({ExecutionTransaction.class, RabbitExecutionConsumer.class, RabbitMessageSender.class})
+    @MapperScan(basePackages = "com.xq.litescheduler", annotationClass = Mapper.class)
+    @Import({ExecutionTransaction.class, RabbitExecutionConsumer.class, RabbitMessageSender.class,
+            ExecutionApi.class, ExecutionServiceImpl.class, ExecutionConverterImpl.class,
+            RecoveryTransaction.class, AttemptOutbox.class})
     static class ExecutorConfiguration {
     }
 
     private final JdbcClient jdbcClient;
     private final ExecutionTransaction transaction;
+    @MockitoBean
+    private ClusterLeases leases;
+    @MockitoBean
+    private JobService jobs;
+    @MockitoBean
+    private AttemptOutputService outputs;
+    @MockitoBean
+    private AttemptFiles files;
     @MockitoSpyBean
     private DataSource dataSource;
     private final ExecutionMessage message = new ExecutionMessage(701, 42, 1);
@@ -354,10 +384,77 @@ class ExecutionTransactionTests {
         }
     }
 
-    /** 两个事务同时领取同一条消息，只有一方可以执行业务。无入参，无返回值。 */
     @Test
-    @DisplayName("并发领取同一条消息时只有一个事务成功")
-    void concurrentClaimsHaveOneWinner() throws Exception {
+    @DisplayName("未就绪节点延迟原消息，不创建尝试且拒绝旧消费者模拟成功")
+    void unpreparedNodeDefersTheSameMessageAndLegacyClaimCannotSimulateAProgram() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=7, program_arguments=JSON_ARRAY('日报'),
+                    timeout_seconds=2, max_attempts=1 WHERE execution_id=42
+                """).update();
+        assertThat(transaction.claim(message, UUID.randomUUID())).isEmpty();
+        assertThat(readExecutionStatus()).isEqualTo("WAITING");
+        assertThat(transaction.attemptExists(message)).isFalse();
+        assertThat(jdbcClient.sql("""
+                SELECT COUNT(*) FROM job_outbox WHERE message_id=701 AND status='PENDING'
+                AND attempt_no=1 AND next_send_at IS NOT NULL
+                """).query(Long.class).single()).isOne();
+        // 旧消费者仍可能持有旧连接。复现旧版的领取语句，避免一次程序执行被误报成模拟成功。
+        assertThatThrownBy(() -> jdbcClient.sql("""
+                UPDATE job_execution SET status='RUNNING'
+                WHERE execution_id=42 AND status='WAITING' AND current_attempt=1
+                """).update()).hasMessageContaining("chk_program_claim");
+        assertThat(readExecutionStatus()).isEqualTo("WAITING");
+    }
+
+    @Test
+    @DisplayName("执行快照同时约束租约期限与最大尝试次数")
+    void snapshotControlsBothLeaseDeadlineAndMaximumAttempts() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=7, program_arguments=JSON_ARRAY('月 报'),
+                       timeout_seconds=3, max_attempts=1 WHERE execution_id=42
+                """).update();
+        UUID token = UUID.randomUUID();
+        JobExecution original = transaction.claim(message, token, () -> true).orElseThrow();
+        assertThat(original.stageId()).isEqualTo(token);
+        assertThat(original.resourceId()).isEqualTo(7);
+        assertThat(original.programArguments()).contains("月 报");
+        assertThat(transaction.renew(message)).isTrue();
+        assertThat(transaction.remainingLeaseMicros(message)).isBetween(1L, 3_000_000L);
+        assertThat(transaction.finish(message, new IllegalStateException("临时取件失败"))).isTrue();
+        assertThat(readExecutionStatus()).isEqualTo("FAILED");
+    }
+
+    @Test
+    @DisplayName("当前程序租约仅能写回一次真实退出码和微秒级起止时间")
+    void storeActualExitCodeOnlyUnderTheCurrentLease() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=8, program_arguments=JSON_ARRAY(),
+                       timeout_seconds=30, max_attempts=2 WHERE execution_id=42
+                """).update();
+        transaction.claim(message, UUID.randomUUID(), () -> true).orElseThrow();
+        assertThat(transaction.finish(message, null)).isFalse();
+        assertThat(readExecutionStatus()).isEqualTo("RUNNING");
+        ProgramResult report = new ProgramResult(19, 1_799_999_999_000_000L, 1_799_999_999_125_000L);
+        assertThat(transaction.finishProgram(message, report)).isTrue();
+        assertThat(transaction.finishProgram(message, new ProgramResult(0, 1, 2))).isFalse();
+        assertThat(readExecutionStatus()).isEqualTo("RETRY_WAIT");
+        assertThat(jdbcClient.sql("""
+                SELECT exit_code=19 AND TIMESTAMPDIFF(MICROSECOND,started_at,ended_at)=125000
+                       AND result='FAILED' AND error_message LIKE '%19%' FROM job_attempt WHERE execution_id=42
+                """).query(Boolean.class).single()).isTrue();
+    }
+
+    /** 无论模拟还是程序执行，两个事务同时领取同一条消息时只有一方可以执行业务。 */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("模拟任务和程序任务并发领取时均只有一个事务成功")
+    void concurrentClaimsHaveOneWinner(boolean program) throws Exception {
+        if (program) {
+            jdbcClient.sql("""
+                    UPDATE job_execution SET resource_id=8, program_arguments=JSON_ARRAY(),
+                        timeout_seconds=30, max_attempts=1 WHERE execution_id=42
+                    """).update();
+        }
         CountDownLatch ready = new CountDownLatch(2);
         Callable<Optional<JobExecution>> claimant = new Callable<>() {
             /** 等待另一个领取方就绪后竞争，返回领取结果。无入参。 */
@@ -365,15 +462,91 @@ class ExecutionTransactionTests {
             public Optional<JobExecution> call() throws InterruptedException {
                 ready.countDown();
                 assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-                return transaction.claim(message, UUID.randomUUID());
+                return transaction.claim(message, UUID.randomUUID(), () -> program);
             }
         };
         try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
             Future<Optional<JobExecution>> first = workers.submit(claimant);
             Future<Optional<JobExecution>> second = workers.submit(claimant);
-            assertThat(first.get().isPresent()).isNotEqualTo(second.get().isPresent());
+            assertThat(first.get(10, TimeUnit.SECONDS).isPresent())
+                    .isNotEqualTo(second.get(10, TimeUnit.SECONDS).isPresent());
         }
         assertThat(jdbcClient.sql("SELECT COUNT(*) FROM job_attempt").query(Long.class).single()).isOne();
+    }
+
+    /** 仅替代分片授权，取消、领取、恢复和待发消息都使用独立的真实 MySQL 事务。 */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("取消程序与首次领取或失败恢复并发时保持执行及待发消息一致")
+    void cancelProgramWhileClaimingOrRecovering(boolean retry, @Autowired ExecutionApi api,
+                                                @Autowired RecoveryTransaction recovery) throws Exception {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=8, program_arguments=JSON_ARRAY(), shard_id=3,
+                    timeout_seconds=30, max_attempts=2 WHERE execution_id=42
+                """).update();
+        ShardLease shard = new ShardLease(3, 11, "test");
+        when(leases.lockValid(shard)).thenReturn(true);
+        if (retry) {
+            transaction.claim(message, UUID.randomUUID(), () -> true).orElseThrow();
+            transaction.finishProgram(message, new ProgramResult(19, 1, 2));
+            api.retryNow(42, "executor-test", new ExecutionRetryDTO(1));
+        }
+        RecoveryCandidate candidate = new RecoveryCandidate(42, 1, api.getExecution(42, null).execution().nextRetryTime());
+        CountDownLatch ready = new CountDownLatch(2);
+        try (ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<Boolean> competing = workers.submit(() -> {
+                ready.countDown();
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+                return retry ? recovery.retry(shard, candidate)
+                        : transaction.claim(message, UUID.randomUUID(), () -> true).isPresent();
+            });
+            ready.countDown();
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            try {
+                assertThat(api.cancelExecution(42, "executor-test").status()).isEqualTo("CANCELLED");
+            } catch (BusinessException conflict) {
+                assertThat(conflict.getErrorCode().getHttpStatus().value()).isEqualTo(409);
+                assertThat(retry).isFalse();
+                assertThat(competing.get(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(readExecutionStatus()).isEqualTo("RUNNING");
+                return;
+            }
+            boolean advanced = competing.get(10, TimeUnit.SECONDS);
+            if (!retry) {
+                assertThat(advanced).isFalse();
+            }
+            assertThat(recovery.retry(shard, candidate)).isFalse();
+            List<ExecutionMessage> messages = jdbcClient.sql("""
+                    SELECT message_id, execution_id, attempt_no FROM job_outbox WHERE execution_id=42
+                    """).query(ExecutionMessage.class).list();
+            assertThat(messages).hasSize(advanced ? 2 : 1);
+            for (ExecutionMessage delivery : messages) {
+                assertThat(transaction.claim(delivery, UUID.randomUUID(), () -> true)).isEmpty();
+            }
+            assertThat(readExecutionStatus()).isEqualTo("CANCELLED");
+            assertThat(api.getExecution(42, null).attempts()).hasSize(retry ? 1 : 0);
+        }
+    }
+
+    @Test
+    @DisplayName("原卷登记失败时回滚程序领取和尝试，重投仍能使用新的暂存编号")
+    void failedOutputReservationRollsBackProgramClaim() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=8, program_arguments=JSON_ARRAY(),
+                    timeout_seconds=30, max_attempts=2 WHERE execution_id=42
+                """).update();
+        doThrow(new IllegalStateException("暂存卷未就绪")).doNothing().when(files).reserve(42, 1);
+
+        assertThatThrownBy(() -> transaction.claim(message, UUID.randomUUID(), () -> true))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("暂存卷未就绪");
+        assertThat(readExecutionStatus()).isEqualTo("WAITING");
+        assertThat(transaction.attemptExists(message)).isFalse();
+
+        UUID token = UUID.randomUUID();
+        JobExecution execution = transaction.claim(message, token, () -> true).orElseThrow();
+        assertThat(execution.stageId()).isEqualTo(token);
+        assertThat(jdbcClient.sql("SELECT delivery_token FROM job_attempt WHERE execution_id = 42")
+                .query(String.class).single()).isEqualTo(token.toString());
     }
 
     /** 尝试插入冲突时，领取事务必须撤销 RUNNING。无入参，无返回值。 */

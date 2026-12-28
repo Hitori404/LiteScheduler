@@ -5,7 +5,8 @@ import { ElMessageBox } from 'element-plus'
 import { ApiError, errorText, get, write } from '@/api/http'
 import { formatTime } from '@/utils/time'
 import { inspectCron } from '@/utils/cron'
-import { type Action, type Job, endpoint } from './jobs'
+import { type Action, type Job, endpoint, programDraft, programBody } from './jobs'
+import ProgramFields from './ProgramFields.vue'
 import CronField from './CronField.vue'
 import Cron from './Cron.vue'
 
@@ -22,6 +23,7 @@ const cronError = ref('')
 const issue = ref('')
 const uncertain = ref(false)
 const plan = ref<Job | undefined>(action.mode === 'create' ? undefined : action.job)
+const program = ref(programDraft(plan.value))
 const latest = ref<Job>()
 const blocked = ref(action.mode === 'edit')
 const conflict = ref(false)
@@ -38,6 +40,7 @@ async function readLatest() {
     if (conflict.value) latest.value = current
     else {
       plan.value = current
+      program.value = programDraft(current)
       name.value = current.jobName
       cron.value = current.cronExpression
       issue.value = ''
@@ -63,7 +66,8 @@ const nameIssue = computed(() => !name.value.trim() ? '请输入任务名称' : 
 
 async function discard() {
   if (busy.value) return false
-  const changed = editing && (name.value !== (plan.value?.jobName ?? '') || cron.value !== (plan.value?.cronExpression ?? ''))
+  const changed = editing && (name.value !== (plan.value?.jobName ?? '') || cron.value !== (plan.value?.cronExpression ?? '')
+    || JSON.stringify(program.value) !== JSON.stringify(programDraft(plan.value)))
   if (!uncertain.value && (!changed || (blocked.value && !conflict.value))) return true
   return ElMessageBox.confirm('未保存的修改将丢失。', '放弃更改？', {
     confirmButtonText:'放弃更改', cancelButtonText:'继续填写', type:'warning'
@@ -83,9 +87,16 @@ async function save() {
     focusInvalid()
     return
   }
+  if (editing && program.value.python) {
+    if (!program.value.resourceId) issue.value = '请选择可用脚本'
+    else if (!Number.isInteger(program.value.timeoutSeconds) || program.value.timeoutSeconds < 1) {
+      issue.value = '最长运行时间必须为正整数'
+    }
+    if (issue.value) return
+  }
   busy.value = true
   try {
-    const body = {jobName: name.value.trim(), cronExpression: cron.value.trim()}
+    const body = {jobName: name.value.trim(), cronExpression: cron.value.trim(), ...programBody(program.value, plan.value)}
     const version = plan.value?.version
     const result = action.mode === 'create'
       ? await write<Job>('POST', path, body)
@@ -132,7 +143,7 @@ function focusInvalid() {
         <div>#{{ plan.jobId }} <span>版本 {{ plan.version }} · {{ plan.enabled ? '已启用' : '已暂停' }}</span></div>
         <div>{{ plan.enabled ? '下次触发时间' : '暂停前计划时间' }} <span>{{ formatTime(plan.nextFireTime) }}</span></div>
         <small v-if="batch">压测批次 {{ batch }} 仅可修改名称。</small>
-        <small v-else-if="editing">仅改名会保留计划时间。调整 Cron 后由服务端重算，启停状态保持不变。</small>
+        <small v-else-if="editing">改名或调整执行配置会保留计划时间。修改 Cron 后由服务端重算，启停状态保持不变。</small>
         <template v-else>
           <strong>{{ plan.jobName }}</strong> · <code>{{ plan.cronExpression }}</code>
           <p>{{ plan.enabled ? '仅停止后续触发，已生成的执行仍可继续' : '从恢复后的第一个触发点重新开始，暂停期间不补跑。' }}</p>
@@ -144,6 +155,10 @@ function focusInvalid() {
         <div :class="{diff:latest.cronExpression!==cron}">Cron <code>{{ latest.cronExpression }}</code></div>
         <div :class="{diff:latest.enabled!==plan.enabled}">状态 <span>{{ latest.enabled ? '已启用' : '已暂停' }}</span></div>
         <div :class="{diff:latest.nextFireTime!==plan.nextFireTime}">计划时间 <span>{{ formatTime(latest.nextFireTime) }}</span></div>
+        <div :class="{diff:JSON.stringify(programDraft(latest))!==JSON.stringify(program)}">执行配置
+          <span v-if="latest.resourceId">#{{ latest.resourceId }} · {{ JSON.stringify(latest.arguments) }} · {{ latest.timeoutSeconds }} 秒 · 最多 {{ latest.maxAttempts }} 次</span>
+          <span v-else>模拟执行</span>
+        </div>
         <small>高亮项与当前草稿或原计划不同。</small>
         <el-button v-if="editing || latest.enabled===plan.enabled" @click="accept">已核对，使用最新版本</el-button>
         <p v-else>状态已变化，请返回列表核对。</p>
@@ -161,9 +176,17 @@ function focusInvalid() {
       </div>
       <div class="details">
         <div>调度时区 <span>Asia/Shanghai</span></div>
-        <div>执行方式 <span>模拟执行</span></div>
-        <small>执行器只打印任务快照。计划触发、消息分发、领取和结果写回均按实际流程执行。</small>
+        <div>执行方式
+          <el-button-group v-if="!batch">
+            <el-button :disabled="locked" :type="program.python ? 'default' : 'primary'" @click="program.python=false">模拟执行</el-button>
+            <el-button :disabled="locked" :type="program.python ? 'primary' : 'default'" @click="program.python=true">Python 脚本</el-button>
+          </el-button-group>
+          <span v-else>模拟执行</span>
+        </div>
+        <small v-if="!program.python">执行器只打印任务快照。{{ plan?.resourceId ? '保存后将解除脚本绑定。' : '计划触发、消息分发、领取和结果写回均按实际流程执行。' }}</small>
+        <small v-else>仅使用已审核的单个 .py 文件，支持 Python 3.14 标准库。</small>
       </div>
+      <ProgramFields v-if="program.python && !batch" v-model="program" :disabled="locked" />
       </template>
       <p v-if="uncertain">请先返回列表刷新并核对结果。同名任务不能证明创建成功。</p>
     </div>

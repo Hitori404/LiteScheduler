@@ -26,7 +26,13 @@ public enum JobErrorCode implements ErrorCode {
     /** 版本已变化，或请求与启停状态不匹配。 */
     VERSION_CONFLICT(2108, "计划版本或状态冲突，请重新查询", HttpStatus.CONFLICT),
     /** 压测批次控制计划的触发及启停。 */
-    BATCH_MANAGED(2109, "压测计划仅可改名，启停和触发规则由批次统一管理", HttpStatus.CONFLICT);
+    BATCH_MANAGED(2109, "压测计划仅可改名，启停和触发规则由批次统一管理", HttpStatus.CONFLICT),
+    /** 程序配置格式、参数内容或数值范围无效。 */
+    INVALID_PROGRAM(2110, "程序配置无效", HttpStatus.BAD_REQUEST),
+    /** 选择的脚本资源尚未核验或当前实例不支持程序。 */
+    RESOURCE_UNAVAILABLE(2111, "请选择已核验的可用脚本", HttpStatus.BAD_REQUEST),
+    /** 手动执行的请求编号无效。 */
+    INVALID_REQUEST_ID(2112, "请提供 UUID 格式的 requestId", HttpStatus.BAD_REQUEST);
 
     private final int code;
     private final String message;

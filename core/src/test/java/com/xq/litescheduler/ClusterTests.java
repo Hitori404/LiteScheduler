@@ -12,7 +12,10 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -103,16 +106,31 @@ class ClusterTests {
 
     @DisplayName("无授权不读取到期任务，重新接管后旧快照失效，新快照只提交一次")
     @Test
-    void onlyTheCurrentShardEpochCanSchedule() {
+    void onlyTheCurrentShardEpochCanSchedule(@Autowired PlatformTransactionManager transactions) {
         jdbcClient.sql("""
-                INSERT INTO scheduler_job (job_name, cron_expression, next_fire_time, shard_id)
-                VALUES ('接管', '0 0 8 * * *', UTC_DATE() - INTERVAL 2 DAY, 9)
+                INSERT INTO scheduler_job (job_name, cron_expression, next_fire_time, shard_id, resource_id,
+                                           program_arguments, timeout_seconds, max_attempts)
+                VALUES ('接管', '0 0 8 * * *', UTC_DATE() - INTERVAL 2 DAY, 9, 901, '["华 东"]', 41, 2)
                 """).update();
         assertThat(scheduler.findDueJobs(5)).isEmpty();
         leases.heartbeat();
         long term = leases.elect(0);
         allocator.balance(term);
         ScheduledJob stale = scheduler.findDueJobs(5).getFirst();
+        long id = stale.jobDefinition().jobId();
+        TransactionTemplate nested = new TransactionTemplate(transactions);
+        nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        nested.executeWithoutResult(status -> {
+            assertThat(scheduler.tryClaim(stale)).isPresent();
+            assertThat(firstMessages(id)).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(firstMessages(id)).isZero();
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM job_execution WHERE job_id=?")
+                .param(id).query(Integer.class).single()).isZero();
+        assertThat(scheduler.findDueJobs(5)).containsExactly(stale);
+        assertThat(leases.handOver(term, stale.shardLease())).isTrue();
+        assertThat(scheduler.tryClaim(stale)).isEmpty();
         jdbcClient.sql("UPDATE scheduler_shard SET lease_until = UTC_TIMESTAMP(6) WHERE shard_id = 9").update();
         allocator.balance(term);
         assertThat(scheduler.tryClaim(stale)).isEmpty();
@@ -120,10 +138,21 @@ class ClusterTests {
         assertThat(scheduler.tryClaim(current)).isPresent();
         assertThat(scheduler.tryClaim(current)).isEmpty();
         assertThat(scheduler.findDueJobs(5)).isEmpty();
+        assertThat(firstMessages(id)).isOne();
         assertThat(jdbcClient.sql("""
                 SELECT e.shard_id FROM job_execution e JOIN job_outbox o ON o.execution_id = e.execution_id
                 WHERE e.job_id = ? AND o.attempt_no = 1 AND o.status = 'PENDING'
+                  AND e.resource_id=901 AND e.max_attempts=2 AND e.timeout_seconds=41
+                  AND e.scheduled_time=UTC_DATE() - INTERVAL 2 DAY AND e.manual_request_id IS NULL
+                  AND e.program_arguments=JSON_ARRAY('华 东')
                 """).param(current.jobDefinition().jobId()).query(Integer.class).single()).isEqualTo(9);
+    }
+
+    private int firstMessages(long id) {
+        return jdbcClient.sql("""
+                SELECT COUNT(*) FROM job_execution JOIN job_outbox USING(execution_id)
+                WHERE job_id=? AND attempt_no=1
+                """).param(id).query(Integer.class).single();
     }
 
     @DisplayName("同一分片两条计划在同一秒到期时，逐条翻页仍各生成一次执行和待发消息")

@@ -37,10 +37,11 @@ public class ExecutionApi {
         return executions.listHistory(jobId, new JobPageDTO(limit, beforeExecutionId));
     }
 
-    /** 按正整数执行编号读取执行及尝试历史，执行不存在时返回 404。 */
+    /** 按正整数编号查询执行。程序输出仅对管理端开放，执行不存在时返回 404。 */
     @GetMapping("/executions/{executionId}")
-    public ExecutionDetailVO getExecution(@PathVariable long executionId) {
-        return executions.getExecution(executionId);
+    public ExecutionDetailVO getExecution(@PathVariable long executionId,
+                                           @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
+        return executions.getExecution(executionId, supplied);
     }
 
     /** 先核对管理令牌，再按客户端看到的尝试编号提前重试时间。令牌无效时返回 403。 */
@@ -52,9 +53,10 @@ public class ExecutionApi {
         return executions.retryNow(executionId, request);
     }
 
-    /** 取消指定执行，重复取消返回原结果，执行已开始或已结束时返回 409。 */
+    /** 取消程序执行时校验管理令牌。重复取消返回原结果，执行已开始或已结束时返回 409。 */
     @PostMapping("/executions/{executionId}/cancel")
-    public ExecutionVO cancelExecution(@PathVariable long executionId) {
-        return executions.cancelExecution(executionId);
+    public ExecutionVO cancelExecution(@PathVariable long executionId,
+                                       @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
+        return executions.cancelExecution(executionId, supplied);
     }
 }

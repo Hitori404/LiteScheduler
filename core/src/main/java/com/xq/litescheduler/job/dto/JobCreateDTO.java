@@ -7,7 +7,8 @@ import tools.jackson.databind.annotation.JsonDeserialize;
  *
  * @param jobName 原始名称，非空白，去首尾空白前最多 128 个码点
  * @param cronExpression 原始六段表达式，去首尾空白前最多 128 个码点
+ * @param program 可选的程序执行配置，省略时创建模拟计划
  */
 @JsonDeserialize(using = JobRequestReader.Create.class)
-public record JobCreateDTO(String jobName, String cronExpression) {
+public record JobCreateDTO(String jobName, String cronExpression, JobProgramDTO program) {
 }

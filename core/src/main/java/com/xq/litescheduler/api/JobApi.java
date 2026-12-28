@@ -2,9 +2,11 @@ package com.xq.litescheduler.api;
 
 import com.xq.litescheduler.job.dto.JobCreateDTO;
 import com.xq.litescheduler.job.dto.JobPageDTO;
+import com.xq.litescheduler.job.dto.JobRunDTO;
 import com.xq.litescheduler.job.dto.JobUpdateDTO;
 import com.xq.litescheduler.job.dto.JobVersionDTO;
 import com.xq.litescheduler.job.service.JobService;
+import com.xq.litescheduler.job.vo.JobRunVO;
 import com.xq.litescheduler.job.vo.JobVO;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -14,6 +16,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -31,8 +34,16 @@ public class JobApi {
     /** 按名称和六段 Cron 创建计划，成功返回 201 和已分片的初始版本。 */
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public JobVO createJob(@Valid @RequestBody JobCreateDTO request) {
-        return jobs.createJob(request);
+    public JobVO createJob(@Valid @RequestBody JobCreateDTO request,
+                             @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
+        return jobs.createJob(request, supplied);
+    }
+
+    /** 管理端手动触发计划，重复提交相同请求编号返回原执行，计划停用时也可执行。 */
+    @PostMapping("/{jobId}/run-now")
+    public JobRunVO runNow(@PathVariable long jobId, @Valid @RequestBody JobRunDTO request,
+                           @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
+        return jobs.runNow(jobId, request, supplied);
     }
 
     /** 按正整数编号查询计划，编号无效返回 400，不存在返回 404。 */
@@ -50,19 +61,22 @@ public class JobApi {
 
     /** 更新指定版本的名称和触发规则，返回新计划。版本冲突时返回 409。 */
     @PutMapping("/{jobId}")
-    public JobVO updateJob(@PathVariable long jobId, @Valid @RequestBody JobUpdateDTO request) {
-        return jobs.updateJob(jobId, request);
+    public JobVO updateJob(@PathVariable long jobId, @Valid @RequestBody JobUpdateDTO request,
+                             @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
+        return jobs.updateJob(jobId, request, supplied);
     }
 
     /** 暂停指定版本的启用计划，返回保留原计划时间的新版本。 */
     @PostMapping("/{jobId}/pause")
-    public JobVO pauseJob(@PathVariable long jobId, @Valid @RequestBody JobVersionDTO request) {
-        return jobs.pauseJob(jobId, request);
+    public JobVO pauseJob(@PathVariable long jobId, @Valid @RequestBody JobVersionDTO request,
+                             @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
+        return jobs.pauseJob(jobId, request, supplied);
     }
 
     /** 恢复指定版本的停用计划，返回重新计算触发时间后的新版本。 */
     @PostMapping("/{jobId}/resume")
-    public JobVO resumeJob(@PathVariable long jobId, @Valid @RequestBody JobVersionDTO request) {
-        return jobs.resumeJob(jobId, request);
+    public JobVO resumeJob(@PathVariable long jobId, @Valid @RequestBody JobVersionDTO request,
+                             @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
+        return jobs.resumeJob(jobId, request, supplied);
     }
 }

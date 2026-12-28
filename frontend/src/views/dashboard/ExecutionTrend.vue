@@ -23,7 +23,7 @@ const series = computed(() => {
   <section class="panel">
     <div class="panel-head">
       <h3>执行趋势</h3>
-      <span class="muted">按原定触发时间 · 次 / {{ minute ? '分钟' : '小时' }}</span>
+      <span class="muted">按原定或手动受理时间 · 次 / {{ minute ? '分钟' : '小时' }}</span>
     </div>
     <Trend :labels="labels" :series="series" unit="次" interactive
       @select="router.push(target(undefined,data.buckets[$event]))" />

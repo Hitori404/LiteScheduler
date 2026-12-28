@@ -1,11 +1,14 @@
 import type { LocationQuery } from 'vue-router'
+import type { Settings } from '../jobs/jobs'
 
-export interface Execution {
+export interface Execution extends Settings {
   executionId: string
   jobId: string
   jobName: string
   status: string
-  scheduledTime: string
+  scheduledTime: string | null
+  triggeredAt?: string
+  triggerType?: 'MANUAL' | 'SCHEDULED'
   currentAttempt: number
   nextRetryTime?: string | null
   lastError?: string | null
@@ -28,6 +31,25 @@ export interface Message {
   sentAt?: string | null
 }
 
+export interface AttemptFile {
+  fileId: string
+  kind: 'STDOUT' | 'STDERR' | 'ARTIFACT'
+  fileName: string
+  sizeBytes: number
+  status: 'PENDING' | 'READY' | 'EXPIRED' | 'LOST' | 'DAMAGED'
+  expiresAt: string
+  preview: string | null
+  truncated: boolean
+  incomplete: boolean
+}
+
+export interface AttemptOutput {
+  attemptNo: number
+  collecting: boolean
+  reason: string | null
+  files: AttemptFile[]
+}
+
 export interface Attempt {
   attemptNo: number
   claimedAt: string
@@ -35,6 +57,12 @@ export interface Attempt {
   result?: string | null
   errorMessage?: string | null
   executorId?: string
+  nodeId?: string | null
+  exitCode?: number | null
+  startedAt?: string | null
+  endedAt?: string | null
+  attemptDurationMillis?: number | null
+  durationMillis?: number | null
   messageId?: string
 }
 
@@ -61,7 +89,7 @@ export function first(q: LocationQuery, name: string) {
   return values(q, name)[0] || ''
 }
 
-export const validId = (id: string) => /^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+export { validId } from '@/utils/id'
 
 export function messagesFor(executionId: string, attemptNo: number, origin: string) {
   return { path: '/messages', query: { executionId, attemptNo, origin } }

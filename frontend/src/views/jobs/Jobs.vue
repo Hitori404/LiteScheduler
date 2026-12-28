@@ -9,12 +9,15 @@ import { inspectCron } from '@/utils/cron'
 import { formatTime } from '@/utils/time'
 import { type Action, type Job, listJobs, size } from './jobs'
 import JobDrawer from './JobDrawer.vue'
+import RunNow from './RunNow.vue'
 
 const route = useRoute()
 const router = useRouter()
 const action = ref<Action>()
 const saved = ref<Job>()
+const running = ref<Job>()
 const filters = computed(() => ({
+  resourceId: String(route.query.resourceId || ''),
   jobId: String(route.query.jobId || ''), keyword: String(route.query.keyword || ''),
   enabled: String(route.query.enabled || ''), includeBenchmarks: route.query.includeBenchmarks === 'true' || !!route.query.batchId,
   batchId: String(route.query.batchId || ''),
@@ -42,19 +45,19 @@ function reload() {
 }
 
 function search() {
-  const { keyword, jobId, enabled, batchId, includeBenchmarks } = form.value
+  const { keyword, jobId, enabled, batchId, includeBenchmarks, resourceId } = form.value
   if (jobId.trim() && !/^[1-9]\d*$/.test(jobId.trim())) {
     ElMessage.warning('任务编号必须是正整数')
     return
   }
-  const query = { keyword: keyword.trim() || undefined, jobId: jobId.trim() || undefined,
+  const query = { resourceId: resourceId || undefined, keyword: keyword.trim() || undefined, jobId: jobId.trim() || undefined,
     enabled: enabled || undefined, batchId: batchId || undefined, includeBenchmarks: includeBenchmarks ? 'true' : undefined }
   if (router.resolve({query}).fullPath === route.fullPath) reload()
   else void router.push({query})
 }
 
 function reset() {
-  form.value = { keyword: '', jobId: '', enabled: '', batchId: '', includeBenchmarks: false }
+  form.value = { keyword: '', jobId: '', resourceId: '', enabled: '', batchId: '', includeBenchmarks: false }
   search()
 }
 
@@ -90,6 +93,7 @@ async function copy(id: string) {
         </el-select>
         <el-checkbox v-model="form.includeBenchmarks" @change="form.batchId = ''; search()">包含压测数据</el-checkbox>
         <el-tag v-if="form.batchId" closable @close="form.batchId=''; search()">批次 {{ form.batchId }}</el-tag>
+        <el-tag v-if="form.resourceId" closable @close="form.resourceId=''; search()">引用脚本 #{{ form.resourceId }}</el-tag>
         <el-button native-type="submit" :icon="Search">查询</el-button>
         <el-button text @click="reset">重置</el-button>
         <el-button type="primary" :icon="Plus" class="new" @click="action={mode:'create'}">新建任务</el-button>
@@ -97,6 +101,7 @@ async function copy(id: string) {
     </section>
     <JobDrawer v-if="action" :action="action" :offline="!writable" @close="action=undefined"
                @saved="saved=$event; action=undefined; reload()" @refresh="reload" />
+    <RunNow v-if="running" :job="running" :offline="!writable" @close="running=undefined" @refresh="reload" />
     <el-alert v-if="writable === false" type="warning" :closable="false">暂无可写调度实例，可准备草稿。<router-link to="/cluster/schedulers">查看调度器节点</router-link></el-alert>
     <el-alert v-else-if="availabilityError" type="warning" :closable="false">调度实例可写状态暂不可用 · {{ availabilityError }}</el-alert>
     <el-alert v-if="saved" type="success" @close="saved=undefined">
@@ -126,13 +131,16 @@ async function copy(id: string) {
                   <small v-if="row.shardId != null">分片 {{ row.shardId }}</small>
                   <small v-if="row.batchId" class="batch">压测批次 {{ row.batchId }}</small>
                 </td>
-                <td><code>{{ row.cronExpression }}</code><small>{{ inspectCron(row.cronExpression).description || '规则待核对' }}</small></td>
+                <td><code>{{ row.cronExpression }}</code><small>{{ inspectCron(row.cronExpression).description || '规则待核对' }}</small>
+                  <small>{{ row.resourceId ? 'Python 脚本 #' + row.resourceId : '模拟执行' }}</small>
+                </td>
                 <td><span class="state" :class="{enabled:row.enabled}">{{ row.enabled ? '已启用' : '已暂停' }}</span></td>
                 <td><small v-if="!row.enabled">暂停前计划时间</small>{{ formatTime(row.nextFireTime) }}</td>
                 <td>{{ row.version }}</td>
                 <td>
                   <el-button link type="primary" :disabled="!writable" @click="action={mode:'edit',job:row}">{{ row.batchId ? '改名' : '编辑' }}</el-button>
                   <el-button link type="primary" :disabled="!writable || !!row.batchId" @click="action={mode:row.enabled?'pause':'resume',job:row}">{{ row.enabled ? '暂停' : '恢复' }}</el-button>
+                  <el-button v-if="!row.batchId && data.total != null" link type="primary" :disabled="!writable || !!error" @click="running=row">立即执行</el-button>
                   <el-button link type="primary" @click="history(row)">查看历史</el-button>
                 </td>
               </tr>

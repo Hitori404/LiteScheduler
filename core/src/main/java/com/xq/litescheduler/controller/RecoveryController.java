@@ -59,8 +59,7 @@ public class RecoveryController {
             if (timeout) {
                 page = mapper.expired(shard, deadline, cursor, batchSize);
             } else {
-                page = mapper.retries(shard, deadline, cursor, batchSize, BusinessRetry.WAITING_STATUS,
-                        BusinessRetry.MAX_ATTEMPTS);
+                page = mapper.retries(shard, deadline, cursor, batchSize, BusinessRetry.WAITING_STATUS);
             }
             // 每条记录独立提交，发生冲突后保留原执行，下一轮再核对。
             for (RecoveryCandidate candidate : page) {

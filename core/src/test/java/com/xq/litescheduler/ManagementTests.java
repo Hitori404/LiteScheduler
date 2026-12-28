@@ -1,5 +1,9 @@
 package com.xq.litescheduler;
 
+import com.xq.litescheduler.leader.ClusterLeases;
+import com.xq.litescheduler.leader.ShardAllocator;
+import com.xq.litescheduler.scheduler.MySqlJobScheduler;
+import com.xq.litescheduler.scheduler.ScheduledJob;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -9,10 +13,22 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.context.WebApplicationContext;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -21,9 +37,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/** 通过 HTTP 接口验证独立 MySQL 库中的计划生命周期和执行历史，每例结束回滚。 */
+/** 通过 HTTP 接口验证独立 MySQL 库中的计划生命周期和执行历史，并发用例在独立连接提交并清理，其余用例回滚。 */
 @SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false",
-        "console.token=management-test-token"})
+        "litescheduler.console.enabled=true", "console.token=management-test-token"})
 @EnabledIfSystemProperty(named = "cluster.test.mysql", matches = "true")
 @Transactional
 class ManagementTests {
@@ -102,6 +118,226 @@ class ManagementTests {
                 .andExpect(jsonPath("$.detail").value("计划不存在"));
         long jobId = createJob("新建").get("jobId").longValue();
         assertThat(read("/jobs/" + jobId + "/executions").size()).isZero();
+    }
+
+    @Test
+    @DisplayName("绑定已核验脚本需要管理凭据，旧客户端编辑名称保留原程序配置")
+    void onlyAdminCanBindAReadyScriptAndLegacyEditsPreserveItsSettings() throws Exception {
+        long asset = register("READY");
+        String plan = """
+                {"jobName":"日报","cronExpression":"0 0 8 * * *","executionMode":"PYTHON",
+                 "resourceId":"%d","arguments":["含 空格", "", "--literal"]}
+                """;
+        mockMvc.perform(post("/jobs").contentType("application/json").content(plan.formatted(asset)))
+                .andExpect(status().isForbidden());
+        for (long invalid : new long[]{register("PREPARING"), register("FAILED"), Long.MAX_VALUE}) {
+            mockMvc.perform(post("/jobs").header("X-Admin-Token", "management-test-token")
+                            .contentType("application/json").content(plan.formatted(invalid)))
+                    .andExpect(status().isBadRequest());
+        }
+        JsonNode created = objectMapper.readTree(mockMvc.perform(post("/jobs")
+                        .header("X-Admin-Token", "management-test-token")
+                        .contentType("application/json").content(plan.formatted(asset)))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray());
+        String path = "/jobs/" + created.get("jobId").asString();
+        assertThat(created.get("executionMode").asString()).isEqualTo("PYTHON");
+        assertThat(created.get("resourceId").asString()).isEqualTo(Long.toString(asset));
+        assertThat(created.get("timeoutSeconds").asInt()).isEqualTo(300);
+        assertThat(created.get("maxAttempts").asInt()).isOne();
+        assertThat(read(path + "/executions").size()).isZero();
+        String rename = """
+                {"jobName":"日报改名","cronExpression":"0 0 8 * * *","version":0}
+                """;
+        mockMvc.perform(put(path).contentType("application/json").content(rename)).andExpect(status().isForbidden());
+        mockMvc.perform(post(path + "/pause").contentType("application/json").content(rename))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(put(path).header("X-Admin-Token", "management-test-token")
+                .contentType("application/json").content(rename)).andExpect(status().isOk());
+        JsonNode edited = read(path);
+        assertThat(edited.get("resourceId")).isEqualTo(created.get("resourceId"));
+        assertThat(edited.get("arguments")).isEqualTo(objectMapper.readTree("[\"含 空格\",\"\",\"--literal\"]"));
+        assertThat(edited.get("nextFireTime")).isEqualTo(created.get("nextFireTime"));
+    }
+
+    @Test
+    @DisplayName("程序参数、超时或尝试上限无效时拒绝创建计划")
+    void rejectInvalidProgramSettingsBeforeScheduling() throws Exception {
+        long asset = register("READY");
+        String plan = """
+                {"jobName":"日报","cronExpression":"0 0 8 * * *","executionMode":"PYTHON",
+                 "resourceId":"%d",%s}
+                """;
+        for (String invalid : new String[]{"\"arguments\":\"a b\"", "\"arguments\":[1]", "\"arguments\":[\"\\u0000\"]",
+                "\"arguments\":[\"" + "报".repeat(22000) + "\"]", "\"timeoutSeconds\":0", "\"timeoutSeconds\":1.5",
+                "\"maxAttempts\":0", "\"maxAttempts\":4", "\"maxAttempts\":null"}) {
+            mockMvc.perform(post("/jobs").header("X-Admin-Token", "management-test-token")
+                            .contentType("application/json").content(plan.formatted(asset, invalid)))
+                    .andExpect(status().isBadRequest());
+        }
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM scheduler_job WHERE resource_id=?")
+                .param(asset).query(Long.class).single()).isZero();
+    }
+
+    private long register(String state) {
+        String id = UUID.randomUUID().toString();
+        jdbcClient.sql("""
+                INSERT INTO program_resource (request_id,file_name,entry_point,size_bytes,sha256,bucket,object_key,
+                                              created_at,status)
+                VALUES (?,'daily.py','daily.py',4,SHA2('pass',256),'test',?,UTC_TIMESTAMP(),?)
+                """).params(id, id, state).update();
+        return jdbcClient.sql("SELECT resource_id FROM program_resource WHERE request_id=?")
+                .param(id).query(Long.class).single();
+    }
+
+    @Test
+    @DisplayName("暂停计划可手动执行，编辑后重复请求仍使用原快照并返回原执行")
+    void replayOfPausedRunReturnsTheSameExecutionAndKeepsTheOldSnapshot() throws Exception {
+        long old = register("READY");
+        String payload = """
+                {"jobName":"日报","version":%d,"cronExpression":"0 0 8 * * *","executionMode":"PYTHON",
+                 "resourceId":"%d","arguments":["%s"],"timeoutSeconds":%d,"maxAttempts":%d}
+                """;
+        String token = "management-test-token";
+        JsonNode job = objectMapper.readTree(mockMvc.perform(post("/jobs").header("X-Admin-Token", token)
+                        .contentType("application/json").content(payload.formatted(0, old, "上 月", 44, 2)))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray());
+        String path = "/jobs/" + job.get("jobId").asString();
+        mockMvc.perform(post(path + "/pause").header("X-Admin-Token", token)
+                .contentType("application/json").content("{\"version\":0}")).andExpect(status().isOk());
+        String body = "{\"requestId\":\"eb08607a-fcc5-4da5-ba4c-0435b7152fb9\",\"version\":1}";
+        mockMvc.perform(post(path + "/run-now").contentType("application/json").content(body))
+                .andExpect(status().isForbidden());
+        JsonNode before = read(path);
+        String original = runNow(path, body);
+        assertThat(read(path)).isEqualTo(before);
+        String edited = payload.formatted(1, register("READY"), "本月", 10, 1);
+        mockMvc.perform(put(path).header("X-Admin-Token", token)
+                .contentType("application/json").content(edited)).andExpect(status().isOk());
+        mockMvc.perform(put(path).header("X-Admin-Token", token)
+                .contentType("application/json").content(edited)).andExpect(status().isConflict());
+        assertThat(runNow(path, body)).isEqualTo(original);
+        mockMvc.perform(post(path + "/run-now").header("X-Admin-Token", token)
+                .contentType("application/json").content(body.replace("eb08607a", "eb08607b")))
+                .andExpect(status().isConflict());
+        assertThat(read(path + "/executions").size()).isOne();
+        assertThat(read(path).get("nextFireTime")).isEqualTo(job.get("nextFireTime"));
+        String execution = "/executions/" + original;
+        JsonNode detail = read(execution);
+        assertThat(detail.get("triggerType").asString()).isEqualTo("MANUAL");
+        assertThat(detail.get("scheduledTime").isNull()).isTrue();
+        assertThat(detail.get("triggeredAt").asString()).endsWith("Z");
+        assertThat(detail.get("resourceId").asString()).isEqualTo(Long.toString(old));
+        assertThat(detail.get("arguments").get(0).asString()).isEqualTo("上 月");
+        assertThat(detail.get("timeoutSeconds").asInt()).isEqualTo(44);
+        assertThat(detail.get("maxAttempts").asInt()).isEqualTo(2);
+        mockMvc.perform(post(execution + "/cancel")).andExpect(status().isForbidden());
+        mockMvc.perform(post(execution + "/cancel").header("X-Admin-Token", token)).andExpect(status().isOk());
+        assertThat(read(execution).get("status").asString()).isEqualTo("CANCELLED");
+    }
+
+    private String runNow(String path, String body) throws Exception {
+        byte[] bytes = mockMvc.perform(post(path + "/run-now").header("X-Admin-Token", "management-test-token")
+                .contentType("application/json").content(body)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        return objectMapper.readTree(bytes).get("executionId").asString();
+    }
+
+    @Test
+    @DisplayName("同秒定时推进不使已确认的手动执行失效")
+    void aScheduledAdvanceDoesNotInvalidateTheConfirmedManualRun(@Autowired ClusterLeases leases,
+            @Autowired ShardAllocator allocator, @Autowired MySqlJobScheduler scheduler) throws Exception {
+        JsonNode job = createJob("同秒试跑");
+        long jobId = job.get("jobId").asLong();
+        leases.heartbeat();
+        allocator.balance(leases.elect(0));
+        jdbcClient.sql("UPDATE scheduler_job SET next_fire_time=UTC_TIMESTAMP() WHERE job_id=?")
+                .param(jobId).update();
+        ScheduledJob due = scheduler.findDueJobs(100).stream().filter(x -> x.jobDefinition().jobId() == jobId)
+                .findFirst().orElseThrow();
+        assertThat(scheduler.tryClaim(due)).isPresent();
+        String path = "/jobs/" + jobId;
+        String confirmed = "{\"requestId\":\"52d401a7-4d5b-40c4-99f7-8c68ecfa66f5\",\"version\":0}";
+        JsonNode scheduled = read(path);
+        assertThat(scheduled.get("version").asLong()).isOne();
+        String executionId = runNow(path, confirmed);
+        assertThat(runNow(path, confirmed)).isEqualTo(executionId);
+        assertThat(read(path)).isEqualTo(scheduled);
+        assertThat(jdbcClient.sql("""
+                SELECT COUNT(*) FROM job_execution JOIN job_outbox USING(execution_id)
+                WHERE job_id=? AND attempt_no=1
+                """).param(jobId).query(Integer.class).single()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("并发重复提交只生成一个手动执行及一条首发消息")
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void concurrentManualRequestsDoNotAdvanceTheJobOrDuplicateTheFirstMessage() throws Exception {
+        JsonNode job = createJob("并发试跑");
+        long jobId = job.get("jobId").asLong();
+        String path = "/jobs/" + jobId;
+        CyclicBarrier start = new CyclicBarrier(6);
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<String>> replies = IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return runNow(path, "{\"requestId\":\"eb08607a-fcc5-4da5-ba4c-0435b7152fb9\"}");
+            })).toList();
+            Set<String> ids = new HashSet<>();
+            for (Future<String> reply : replies) {
+                ids.add(reply.get(10, TimeUnit.SECONDS));
+            }
+            assertThat(ids).hasSize(1);
+            assertThat(read(path)).isEqualTo(job);
+            assertThat(jdbcClient.sql("""
+                    SELECT COUNT(*) FROM job_execution e JOIN job_outbox o USING(execution_id)
+                    WHERE e.job_id=? AND o.attempt_no=1 AND e.scheduled_time IS NULL
+                    """).param(jobId).query(Long.class).single()).isOne();
+        } finally {
+            jdbcClient.sql("DELETE o FROM job_outbox o JOIN job_execution e USING(execution_id) WHERE e.job_id=?")
+                    .param(jobId).update();
+            jdbcClient.sql("DELETE FROM job_execution WHERE job_id=?").param(jobId).update();
+            jdbcClient.sql("DELETE FROM scheduler_job WHERE job_id=?").param(jobId).update();
+        }
+    }
+
+    @Test
+    @DisplayName("立即重试遵循快照尝试上限，只有管理端能读取日志与过期产物")
+    void enforceSnapshotRetryLimitAndProtectOutput() throws Exception {
+        long jobId = createJob("程序快照").get("jobId").longValue();
+        jdbcClient.sql("""
+                INSERT INTO job_execution (job_id, job_name, scheduled_time, status, current_attempt, created_at,
+                                           next_retry_time, resource_id, max_attempts)
+                VALUES (?, '程序快照', '2026-01-01', 'RETRY_WAIT', 1, UTC_TIMESTAMP(), '2099-01-01', 7, 1)
+                """).param(jobId).update();
+        long executionId = read("/jobs/" + jobId + "/executions").get(0).get("executionId").longValue();
+        jdbcClient.sql("""
+                INSERT INTO job_attempt (execution_id, attempt_no, shard_id, executor_id, delivery_token, claimed_at,
+                                         lease_until, max_run_until, finished_at, result, exit_code, started_at, ended_at)
+                VALUES (?, 1, 0, UUID(), UUID(), '2026-01-01', UTC_TIMESTAMP(), UTC_TIMESTAMP(),
+                        '2026-01-01 00:00:03', 'FAILED', 5, '2026-01-01 00:00:01', '2026-01-01 00:00:01.123')
+                """).param(executionId).update();
+        jdbcClient.sql("INSERT INTO attempt_output(execution_id,attempt_no,volume_id,collecting) VALUES (?,1,UUID(),0)")
+                .param(executionId).update();
+        jdbcClient.sql("""
+                INSERT INTO attempt_file (file_id, execution_id, attempt_no, kind, file_name, bucket, object_key,
+                                          size_bytes, sha256, truncated, status, expires_at)
+                VALUES (UUID(), ?, 1, 'ARTIFACT', 'report.csv', 'private', UUID(), 0, SHA2('',256), 0,
+                        'READY', '2020-01-01')
+                """).param(executionId).update();
+        String path = "/executions/" + executionId;
+        mockMvc.perform(post(path + "/retry-now").header("X-Admin-Token", "management-test-token")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"expectedAttempt\":1}"))
+                .andExpect(status().isConflict());
+        mockMvc.perform(get(path)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.attempts[0].durationMillis").value(123))
+                .andExpect(jsonPath("$.attempts[0].attemptDurationMillis").value(3000))
+                .andExpect(jsonPath("$.outputs").doesNotExist());
+        mockMvc.perform(get(path).header("X-Admin-Token", "invalid")).andExpect(status().isForbidden());
+        mockMvc.perform(get(path).header("X-Admin-Token", "management-test-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outputs[0].files[0].status").value("EXPIRED"))
+                .andExpect(jsonPath("$.outputs[0].files[0].incomplete").value(true))
+                .andExpect(jsonPath("$.outputs[0].files[0].objectKey").doesNotExist())
+                .andExpect(jsonPath("$.outputs[0].files[0].bucket").doesNotExist());
     }
 
     /** 只接受有未来时间的六段 Cron，上海早八点对应 UTC 零点。 */

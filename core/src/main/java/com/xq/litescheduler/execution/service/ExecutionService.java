@@ -15,9 +15,15 @@ public interface ExecutionService {
     /** 在同一事务快照中读取执行及其尝试历史，按尝试编号升序返回。 */
     ExecutionDetailVO getExecution(long executionId);
 
+    /** 程序执行仅在提供并验证管理令牌后附带输出，未提供时保留普通诊断详情。 */
+    ExecutionDetailVO getExecution(long executionId, String supplied);
+
     /** 将指定等待尝试的重试时间提前到当前时刻，不新建消息或尝试，状态变化时拒绝请求。 */
     ExecutionVO retryNow(long executionId, ExecutionRetryDTO request);
 
     /** 取消排队或等待重试的执行，重复请求返回原取消结果，其他状态拒绝取消。 */
     ExecutionVO cancelExecution(long executionId);
+
+    /** 取消程序执行需要管理令牌，令牌校验在执行行加锁之后、幂等判断之前。 */
+    ExecutionVO cancelExecution(long executionId, String supplied);
 }

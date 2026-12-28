@@ -1,0 +1,14 @@
+# Private network namespace. Filter before Docker rewrites embedded DNS to its local port.
+table inet lite_runner {
+    chain outbound {
+        type filter hook output priority -150; policy drop;
+        ip daddr 127.0.0.11 udp dport 53 accept
+        ip daddr 127.0.0.11 tcp dport 53 accept
+        # Docker answers from a translated port on loopback in this same network namespace.
+        ip saddr 127.0.0.11 ip daddr 127.0.0.0/8 ct direction reply accept
+        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                   172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15,
+                   224.0.0.0/4, 240.0.0.0/4 } reject
+        meta nfproto ipv4 accept
+    }
+}

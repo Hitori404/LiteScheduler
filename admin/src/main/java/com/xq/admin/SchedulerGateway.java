@@ -1,6 +1,7 @@
 package com.xq.admin;
 
 import com.xq.admin.cluster.InstanceProbes;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Component;
@@ -10,6 +11,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.ProxySelector;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -50,16 +52,21 @@ public class SchedulerGateway {
     JsonNode send(String method, String path, Object body, boolean internal) {
         Iterator<String> candidates = probes.readyInstances().iterator();
         while (candidates.hasNext()) {
-            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(candidates.next() + path))
-                    .timeout(Duration.ofSeconds(internal ? 24 : 6));
+            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(candidates.next() + path));
             if (internal) {
                 request.header("X-Admin-Token", token);
             }
-            if (body != null) {
-                request.header("Content-Type", "application/json");
+            if (body instanceof InputStream stream) {
+                request.header("Content-Type", "application/octet-stream").timeout(Duration.ofMinutes(3))
+                        .method(method, HttpRequest.BodyPublishers.ofInputStream(() -> stream));
+            } else {
+                if (body != null) {
+                    request.header("Content-Type", "application/json");
+                }
+                request.timeout(Duration.ofSeconds(internal ? 24 : 6))
+                        .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                                : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)));
             }
-            request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
-                    : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)));
             try {
                 HttpResponse<byte[]> response = client.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
                 int code = response.statusCode();
@@ -79,10 +86,49 @@ public class SchedulerGateway {
                 }
             }
         }
-        if (Thread.currentThread().isInterrupted()) {
-            throw new ResponseStatusException(SERVICE_UNAVAILABLE, "就绪检查已中断");
+        throw noReadyInstance();
+    }
+
+    /** 只将受信任调度实例的附件内容、文件名和长度返回给调用方，传输开始后不切换节点。 */
+    void download(String path, HttpServletResponse target) throws IOException {
+        if (token.isBlank()) {
+            throw new ResponseStatusException(SERVICE_UNAVAILABLE, "管理服务凭据未配置");
         }
-        throw new ResponseStatusException(SERVICE_UNAVAILABLE, "暂无就绪的调度实例，请检查集群状态");
+        Iterator<String> candidates = probes.readyInstances().iterator();
+        while (candidates.hasNext()) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(candidates.next() + path))
+                    .timeout(Duration.ofMinutes(2)).header("X-Admin-Token", token).build();
+            HttpResponse<InputStream> response;
+            try {
+                response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ResponseStatusException(BAD_GATEWAY, "下载已中断", e);
+            } catch (IOException unavailable) {
+                continue;
+            }
+            try (InputStream input = response.body()) {
+                int code = response.statusCode();
+                if (code != 200) {
+                    throw new ResponseStatusException(code >= 400 ? HttpStatusCode.valueOf(code) : BAD_GATEWAY,
+                            code == 410 ? "文件已过期" : "文件不可用，请刷新详情");
+                }
+                target.setContentType("application/octet-stream");
+                target.setHeader("Content-Disposition", response.headers().firstValue("Content-Disposition")
+                        .orElse("attachment"));
+                response.headers().firstValueAsLong("Content-Length").ifPresent(target::setContentLengthLong);
+                input.transferTo(target.getOutputStream());
+                return;
+            }
+        }
+        throw noReadyInstance();
+    }
+
+    private ResponseStatusException noReadyInstance() {
+        if (Thread.currentThread().isInterrupted()) {
+            return new ResponseStatusException(SERVICE_UNAVAILABLE, "就绪检查已中断");
+        }
+        return new ResponseStatusException(SERVICE_UNAVAILABLE, "暂无就绪的调度实例，请检查集群状态");
     }
 
     private String errorDetail(HttpResponse<byte[]> response) {

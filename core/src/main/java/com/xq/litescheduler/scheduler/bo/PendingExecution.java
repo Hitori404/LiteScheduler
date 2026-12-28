@@ -1,13 +1,12 @@
 package com.xq.litescheduler.scheduler.bo;
 
-import com.xq.litescheduler.job.JobDefinition;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
 
 import java.time.LocalDateTime;
 
-/** 原计划推进成功后写入的执行快照。主键由 MySQL 回填，用于同一事务中的首次消息投递。 */
+/** 定时或手动触发的执行快照写入参数。主键由 MySQL 回填，用于同一事务中的首次消息投递。 */
 @Getter
 @RequiredArgsConstructor
 public class PendingExecution {
@@ -15,12 +14,12 @@ public class PendingExecution {
     @Setter
     private Long executionId;
 
-    /** 推进前的计划编号、名称和触发规则。 */
-    private final JobDefinition job;
+    /** 当前事务已锁定的计划编号。 */
+    private final long jobId;
 
-    /** 本次计划触发时间，按 UTC 保存，精确到秒。 */
+    /** 本次计划触发时间，按 UTC 保存，手动触发时为空。 */
     private final LocalDateTime scheduledTime;
 
-    /** 触发时持有授权的分片编号。 */
-    private final int shardId;
+    /** 手动触发的幂等请求编号，定时触发时为空。 */
+    private final String requestId;
 }

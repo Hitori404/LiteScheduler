@@ -58,8 +58,83 @@ class QueryTests {
                     sent_at DATETIME(6), claim_token VARCHAR);
                 INSERT INTO job_outbox VALUES
                     (701, 42, 1, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret'),
-                    (702, 42, 2, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret')
+                    (702, 42, 2, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret');
+                ALTER TABLE scheduler_job ADD (resource_id BIGINT, program_arguments VARCHAR,
+                    timeout_seconds INT, max_attempts INT DEFAULT 3);
+                ALTER TABLE job_execution ADD (created_at DATETIME(6), resource_id BIGINT, program_arguments VARCHAR,
+                    timeout_seconds INT, max_attempts INT DEFAULT 3);
+                CREATE TABLE attempt_output (execution_id BIGINT, attempt_no INT, collecting BOOLEAN, reason VARCHAR);
+                CREATE TABLE attempt_file (execution_id BIGINT, attempt_no INT, file_id VARCHAR, kind VARCHAR,
+                    file_name VARCHAR, size_bytes BIGINT, preview VARCHAR, truncated BOOLEAN, status VARCHAR,
+                    expires_at DATETIME, object_key VARCHAR);
+                ALTER TABLE job_attempt ADD (node_id VARCHAR, exit_code INT, started_at DATETIME(6), ended_at DATETIME(6))
                 """).update();
+    }
+
+    @Test
+    @DisplayName("日志预览保留纯文本和过期状态，隐藏对象键及其他执行的文件")
+    void historyKeepsPlainPreviewsAndHidesExpiredFilesAndKeys() throws Exception {
+        jdbc.sql("""
+                UPDATE job_execution SET resource_id=7 WHERE execution_id=42;
+                INSERT INTO attempt_output VALUES (42,1,FALSE,NULL), (42,2,TRUE,NULL);
+                INSERT INTO attempt_file VALUES
+                  (42,1,'file-1','STDERR','stderr.log',80000,'<b>日志</b>',TRUE,'READY','2020-01-01','private'),
+                  (42,1,'file-2','ARTIFACT','report.csv',15,NULL,FALSE,'PENDING','2099-01-01','private'),
+                  (43,1,'wrong','STDERR','stderr.log',42,NULL,FALSE,'READY','2099-01-01','private')
+                """).update();
+        read("/api/executions/42").andExpect(status().isOk())
+                .andExpect(jsonPath("$.outputs.length()").value(2))
+                .andExpect(jsonPath("$.outputs[1].attemptNo").value(2))
+                .andExpect(jsonPath("$.outputs[1].collecting").value(true))
+                .andExpect(jsonPath("$.outputs[1].files").isArray())
+                .andExpect(jsonPath("$.outputs[1].files").isEmpty())
+                .andExpect(jsonPath("$.outputs[0].files.length()").value(2))
+                .andExpect(jsonPath("$.outputs[0].files[0].preview").value("<b>日志</b>"))
+                .andExpect(jsonPath("$.outputs[0].files[0].truncated").value(true))
+                .andExpect(jsonPath("$.outputs[0].files[0].status").value("EXPIRED"))
+                .andExpect(jsonPath("$.outputs[0].files[1].status").value("PENDING"))
+                .andExpect(jsonPath("$.outputs[0].files[1].incomplete").value(true))
+                .andExpect(jsonPath("$.outputs[0].files[1].objectKey").doesNotExist());
+    }
+
+    @Test
+    @DisplayName("按资源查询暂停计划，手动执行按受理时间展示原始参数与耗时")
+    void pausedReferencesAndManualSnapshotsAreQueryableByResourceAndAcceptanceTime() throws Exception {
+        jdbc.sql("""
+                UPDATE scheduler_job SET enabled=FALSE,resource_id=9007199254740993,
+                    program_arguments='["月报", "a b"]',timeout_seconds=60,max_attempts=1 WHERE job_id=1;
+                UPDATE job_execution SET resource_id=42,program_arguments='["旧"]',timeout_seconds=300,
+                    scheduled_time=NULL,created_at='2026-12-20 16:01:01.000012' WHERE execution_id=42;
+                UPDATE job_attempt SET node_id='node-b',exit_code=0,started_at='2026-12-20 16:01:01.000500',
+                    ended_at='2026-12-20 16:01:01.050510' WHERE execution_id=42 AND attempt_no=2
+                """).update();
+        read("/api/jobs?resourceId=9007199254740993")
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].enabled").value(false))
+                .andExpect(jsonPath("$.items[0].executionMode").value("PYTHON"))
+                .andExpect(jsonPath("$.items[0].resourceId").value("9007199254740993"))
+                .andExpect(jsonPath("$.items[0].arguments[1]").value("a b"));
+        read("/api/jobs?resourceId=0").andExpect(status().isBadRequest());
+        String range = "?from=2026-12-20T16:00:00Z&to=2026-12-20T16:02:00Z";
+        read("/api/executions" + range).andExpect(jsonPath("$.items[0].executionId").value(42))
+                .andExpect(jsonPath("$.items[0].triggerType").value("MANUAL"));
+        read("/api/jobs/1/executions?limit=1")
+                .andExpect(jsonPath("$[0].executionId").value(42))
+                .andExpect(jsonPath("$[0].triggerType").value("MANUAL"))
+                .andExpect(jsonPath("$[0].triggeredAt").value("2026-12-20T16:01:01.000012Z"))
+                .andExpect(jsonPath("$[0].executionMode").value("PYTHON"))
+                .andExpect(jsonPath("$[0].arguments[0]").value("旧"))
+                .andExpect(jsonPath("$[0].maxAttempts").value(3));
+        read("/api/overview" + range + "&bucket=minute")
+                .andExpect(jsonPath("$.buckets[1].statusCounts.SUCCESS").value(1));
+        read("/api/executions/42").andExpect(jsonPath("$.triggeredAt").value("2026-12-20T16:01:01.000012Z"))
+                .andExpect(jsonPath("$.resourceId").value("42")).andExpect(jsonPath("$.arguments[0]").value("旧"))
+                .andExpect(jsonPath("$.timeoutSeconds").value(300)).andExpect(jsonPath("$.maxAttempts").value(3))
+                .andExpect(jsonPath("$.attempts[1].nodeId").value("node-b"))
+                .andExpect(jsonPath("$.attempts[1].exitCode").value(0))
+                .andExpect(jsonPath("$.attempts[1].durationMillis").value(50))
+                .andExpect(jsonPath("$.attempts[0].attemptDurationMillis").value(0))
+                .andExpect(jsonPath("$.attempts[0].durationMillis").doesNotExist())
+                .andExpect(jsonPath("$.attempts[0].exitCode").doesNotExist());
     }
 
     @Test
@@ -70,7 +145,8 @@ class QueryTests {
                 .andExpect(jsonPath("$[0].executionId").value(42))
                 .andExpect(jsonPath("$[0].scheduledTime").value("2026-12-20T16:00:00Z"));
         jdbc.sql("""
-                INSERT INTO job_execution VALUES
+                INSERT INTO job_execution
+                    (execution_id, job_id, job_name, scheduled_time, status, current_attempt, next_retry_time) VALUES
                     (9007199254740993, 1, '新名称', '2026-12-19 16:00:00', 'WAITING', 1, NULL)
                 """).update();
         read(history).andExpect(jsonPath("$[0].executionId").value(9007199254740993L));
@@ -128,6 +204,42 @@ class QueryTests {
                 .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].messageId").value(702))
                 .andExpect(jsonPath("$.items[0].claimToken").doesNotExist());
         read("/api/executions/99").andExpect(status().isNotFound());
+    }
+
+    @Test
+    @DisplayName("按文件名、长整型编号及原始请求查询脚本，不暴露存储元数据")
+    void findProgramsByLiteralNameIdOrOriginalRequestWithoutExposingStorage() throws Exception {
+        jdbc.sql("""
+                CREATE TABLE program_resource (resource_id BIGINT PRIMARY KEY, request_id VARCHAR,
+                  file_name VARCHAR, entry_point VARCHAR, size_bytes BIGINT, status VARCHAR,
+                  failure_reason VARCHAR, created_at DATETIME, object_key VARCHAR, bucket VARCHAR, sha256 VARCHAR);
+                INSERT INTO program_resource VALUES
+                  (2, 'c2cf674d-a9da-476f-8d54-49f51b194e82', 'ab.py', 'ab.py', 9, 'PREPARING', NULL,
+                   '2026-12-27 01:00:00', 'hidden', 'private', 'secret'),
+                  (3, 'a4762494-f1d2-4574-93e2-df57d66942a5', 'a_b.py', 'a_b.py', 9, 'READY', NULL,
+                   '2026-12-27 02:00:00', 'hidden', 'private', 'secret'),
+                  (9007199254740993, '36594e3e-f731-461b-bccc-e1a3b55c951a', 'a_b.py', 'a_b.py', 16,
+                   'FAILED', '程序文件保存失败', '2026-12-27 03:00:00', 'hidden', 'private', 'secret')
+                """).update();
+        read("/api/resources?fileName=a_b&size=1").andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(2))
+                .andExpect(jsonPath("$.items[0].resourceId").value("9007199254740993"))
+                .andExpect(jsonPath("$.items[0].entryPoint").value("a_b.py"))
+                .andExpect(jsonPath("$.items[0].status").value("FAILED"))
+                .andExpect(jsonPath("$.items[0].failureReason").value("程序文件保存失败"))
+                .andExpect(jsonPath("$.items[0].createdAt").value("2026-12-27T03:00:00Z"))
+                .andExpect(jsonPath("$.items[0].objectKey").doesNotExist())
+                .andExpect(jsonPath("$.items[0].bucket").doesNotExist())
+                .andExpect(jsonPath("$.items[0].sha256").doesNotExist());
+        read("/api/resources?resourceId=9007199254740993").andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].sizeBytes").value(16));
+        read("/api/resources?requestId=a4762494-f1d2-4574-93e2-df57d66942a5")
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].resourceId").value("3"));
+        read("/api/resources?resourceId=0").andExpect(status().isBadRequest());
+        read("/api/resources?readyOnly=true").andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].resourceId").value("3"));
+        read("/api/resources?size=101").andExpect(status().isBadRequest());
+        read("/api/resources/3/download").andExpect(status().isNotFound());
     }
 
     @Test

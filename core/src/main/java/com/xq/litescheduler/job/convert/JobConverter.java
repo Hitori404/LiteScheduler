@@ -1,5 +1,6 @@
 package com.xq.litescheduler.job.convert;
 
+import com.xq.litescheduler.api.RunSettings;
 import com.xq.litescheduler.job.dto.JobCreateDTO;
 import com.xq.litescheduler.job.entity.Job;
 import com.xq.litescheduler.job.vo.JobVO;
@@ -20,7 +21,10 @@ public interface JobConverter {
     @Mapping(target = "shardId", constant = "-1")
     @Mapping(target = "jobName", source = "request.jobName", qualifiedByName = "strip")
     @Mapping(target = "cronExpression", source = "request.cronExpression", qualifiedByName = "strip")
-    Job toEntity(JobCreateDTO request, LocalDateTime nextFireTime);
+    Job toEntity(JobCreateDTO request, LocalDateTime nextFireTime, RunSettings settings);
+
+    /** 读取现有绑定，供局部修改、暂停和恢复时保留所有原有配置。 */
+    RunSettings toSettings(Job job);
 
     /** 只对已校验的请求文本去除首尾空白。 */
     @Named("strip")

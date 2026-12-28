@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.program.mapper.DownloadMapper">
+    <select id="find" resultType="com.xq.litescheduler.program.mapper.DownloadMapper$Registered">
+        SELECT file_name, kind, size_bytes, sha256, bucket, object_key, status,
+               expires_at &lt;= UTC_TIMESTAMP(6) AS expired
+        FROM attempt_file
+        WHERE execution_id = #{executionId} AND attempt_no = #{attemptNo} AND file_id = #{fileId}
+    </select>
+    <update id="markDamaged">
+        UPDATE attempt_file SET status = 'DAMAGED' WHERE file_id = #{fileId} AND status = 'READY'
+    </update>
+    <select id="isReady" resultType="boolean" useCache="false">
+        SELECT expires_at > UTC_TIMESTAMP(6) AND status = 'READY'
+        FROM attempt_file WHERE file_id = #{fileId}
+    </select>
+</mapper>

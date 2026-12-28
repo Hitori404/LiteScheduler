@@ -8,6 +8,7 @@ import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardLease;
 import com.xq.litescheduler.executor.ExecutionMessage;
 import com.xq.litescheduler.executor.ExecutionTransaction;
+import com.xq.litescheduler.executor.ProgramResult;
 import com.xq.litescheduler.leader.ClusterCoordinator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -92,6 +93,30 @@ class RecoveryTests {
                   AND a.result = 'FAILED' AND a.error_message LIKE '%超时%'
                   AND TIMESTAMPDIFF(MICROSECOND, a.finished_at, e.next_retry_time) BETWEEN 5001000 AND 5500000
                 """).query(Integer.class).single()).isOne();
+    }
+
+    /** 单次程序的租约到期后直接失败，扫描和迟到的成功都不能重新打开它。 */
+    @Test
+    @DisplayName("单次程序租约到期后，重复恢复和迟到结果不能重新打开执行")
+    void expiredProgramUsesItsOriginalAttemptLimit() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=9, program_arguments=JSON_ARRAY('日报'),
+                    timeout_seconds=5, max_attempts=1 WHERE execution_id=42
+                """).update();
+        executor.claim(message, UUID.randomUUID(), () -> true).orElseThrow();
+        jdbcClient.sql("UPDATE job_attempt SET lease_until=UTC_TIMESTAMP(6) WHERE execution_id=42").update();
+        controller.recover();
+        controller.recover();
+        assertThat(executor.finishProgram(message, new ProgramResult(0, 1, 2))).isFalse();
+        assertThat(status()).isEqualTo("FAILED");
+        assertThat(executions.getExecution(42).attempts()).singleElement().satisfies(a -> {
+            assertThat(a.errorMessage()).contains("超时");
+            assertThat(a.exitCode()).isNull();
+            assertThat(a.attemptDurationMillis()).isNotNegative();
+            assertThat(a.durationMillis()).isNull();
+        });
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM job_outbox WHERE execution_id=42")
+                .query(Long.class).single()).isOne();
     }
 
     /** 业务失败后到期再发新消息，第三次超时直接失败，不能继续生成第四条消息。 */

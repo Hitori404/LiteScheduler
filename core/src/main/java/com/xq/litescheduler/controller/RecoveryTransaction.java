@@ -44,7 +44,7 @@ public class RecoveryTransaction {
             return false;
         }
         OptionalInt next = BusinessRetry.nextAttempt(current.get().status(), candidate.attemptNo(),
-                current.get().nextRetryTime());
+                current.get().nextRetryTime(), current.get().maxAttempts());
         if (next.isEmpty()) {
             return false;
         }

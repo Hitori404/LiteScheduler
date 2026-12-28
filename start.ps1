@@ -12,8 +12,15 @@ try {
     }
     $image = docker image ls -q "${project}:console"
     if ($LASTEXITCODE) { throw 'Docker is unavailable' }
-    if ($Rebuild -or !$image -or !(Test-Path -LiteralPath admin/target/admin.jar)) {
+    $runner = docker image ls -q "${project}:runner"
+    if ($Rebuild -or !$image -or !$runner -or !(Test-Path -LiteralPath admin/target/admin.jar)) {
         & "$PSScriptRoot/build.ps1" -TestProject:$TestProject
+    }
+    try {
+        docker @compose up -d --no-build --wait --wait-timeout 75 program-s3
+        if ($LASTEXITCODE) { throw 'Object storage startup failed' }
+    } catch {
+        Write-Warning 'Object storage unavailable. Simulated jobs and benchmarks can still run. Check program-s3 and seaweedfs.'
     }
     docker @compose up -d --no-build --wait --wait-timeout 180 app-a app-b
     if ($LASTEXITCODE) { throw 'Compose startup failed. Check Docker and db-init logs.' }

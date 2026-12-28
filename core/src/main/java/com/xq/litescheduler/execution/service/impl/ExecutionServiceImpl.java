@@ -1,5 +1,6 @@
 package com.xq.litescheduler.execution.service.impl;
 
+import com.xq.litescheduler.api.AdminAccess;
 import com.xq.litescheduler.common.exception.BusinessException;
 import com.xq.litescheduler.execution.BusinessRetry;
 import com.xq.litescheduler.execution.convert.ExecutionConverter;
@@ -7,12 +8,14 @@ import com.xq.litescheduler.execution.dto.ExecutionRetryDTO;
 import com.xq.litescheduler.execution.entity.Execution;
 import com.xq.litescheduler.execution.enums.ExecutionErrorCode;
 import com.xq.litescheduler.execution.mapper.ExecutionManagementMapper;
+import com.xq.litescheduler.execution.service.AttemptOutputService;
 import com.xq.litescheduler.execution.service.ExecutionService;
+import com.xq.litescheduler.execution.vo.AttemptVO;
 import com.xq.litescheduler.execution.vo.ExecutionDetailVO;
 import com.xq.litescheduler.execution.vo.ExecutionVO;
 import com.xq.litescheduler.job.dto.JobPageDTO;
 import com.xq.litescheduler.job.service.JobService;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -20,13 +23,24 @@ import java.util.List;
 
 /** 在同一事务锁定执行、复核状态和写回结果。尝试递增和新消息仍由恢复控制器负责。 */
 @Service
-@RequiredArgsConstructor
 public class ExecutionServiceImpl implements ExecutionService {
     private static final String CANCELLED = "CANCELLED";
 
     private final JobService jobs;
     private final ExecutionManagementMapper mapper;
     private final ExecutionConverter converter;
+    private final AttemptOutputService outputs;
+    private final String token;
+
+    /** 注入管理凭据，程序执行取消和输出访问都在读取实际执行类型后再鉴权。 */
+    public ExecutionServiceImpl(JobService jobs, ExecutionManagementMapper mapper, ExecutionConverter converter,
+                                AttemptOutputService outputs, @Value("${console.token:}") String token) {
+        this.jobs = jobs;
+        this.mapper = mapper;
+        this.converter = converter;
+        this.outputs = outputs;
+        this.token = token;
+    }
 
     /** {@inheritDoc} */
     @Override
@@ -39,8 +53,20 @@ public class ExecutionServiceImpl implements ExecutionService {
     @Override
     @Transactional(readOnly = true)
     public ExecutionDetailVO getExecution(long executionId) {
+        return getExecution(executionId, null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true)
+    public ExecutionDetailVO getExecution(long executionId, String supplied) {
         ExecutionVO execution = converter.toVO(read(executionId, false));
-        return new ExecutionDetailVO(execution, mapper.listAttempts(executionId));
+        List<AttemptVO> attempts = mapper.listAttempts(executionId);
+        if (supplied == null || execution.resourceId() == null) {
+            return new ExecutionDetailVO(execution, attempts, List.of());
+        }
+        AdminAccess.require(token, supplied);
+        return new ExecutionDetailVO(execution, attempts, outputs.listOutputs(executionId));
     }
 
     /** {@inheritDoc} */
@@ -53,7 +79,8 @@ public class ExecutionServiceImpl implements ExecutionService {
         }
         Execution current = read(executionId, true);
         if (current.getCurrentAttempt() != expected || BusinessRetry.nextAttempt(
-                current.getStatus(), current.getCurrentAttempt(), current.getNextRetryTime()).isEmpty()) {
+                current.getStatus(), current.getCurrentAttempt(), current.getNextRetryTime(),
+                current.getMaxAttempts()).isEmpty()) {
             throw new BusinessException(ExecutionErrorCode.RETRY_CONFLICT);
         }
         // 已经到期时影响零行也是成功，幂等请求必须保留首次提前后的时间。
@@ -65,7 +92,17 @@ public class ExecutionServiceImpl implements ExecutionService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public ExecutionVO cancelExecution(long executionId) {
+        return cancelExecution(executionId, null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public ExecutionVO cancelExecution(long executionId, String supplied) {
         Execution execution = read(executionId, true);
+        if (execution.getResourceId() != null) {
+            AdminAccess.require(token, supplied);
+        }
         if (CANCELLED.equals(execution.getStatus())) {
             return converter.toVO(execution);
         }

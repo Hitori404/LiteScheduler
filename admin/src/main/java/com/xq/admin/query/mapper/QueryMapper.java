@@ -5,20 +5,31 @@ import com.xq.admin.query.bo.StatusCount;
 import com.xq.admin.query.dto.ExecutionQueryDTO;
 import com.xq.admin.query.dto.JobQueryDTO;
 import com.xq.admin.query.dto.MessageQueryDTO;
+import com.xq.admin.query.dto.ResourceQueryDTO;
+import com.xq.admin.query.vo.AttemptOutputVO;
 import com.xq.admin.query.vo.AttemptVO;
 import com.xq.admin.query.vo.ExecutionVO;
 import com.xq.admin.query.vo.HistoryEntryVO;
 import com.xq.admin.query.vo.JobVO;
 import com.xq.admin.query.vo.MessageVO;
+import com.xq.admin.query.vo.ResourceVO;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 
 /** 跨表只读投影，所有查询均由调用服务管理同一只读事务。 */
 @Mapper
 public interface QueryMapper {
+    /** 返回满足资源和原始上传请求筛选条件的脚本总数。 */
+    long countResources(@Param("query") ResourceQueryDTO query, @Param("requestId") String requestId);
+
+    /** 按资源编号倒序读取一页脚本，返回公开元数据。 */
+    List<ResourceVO> listResources(@Param("query") ResourceQueryDTO query, @Param("requestId") String requestId,
+                                   @Param("offset") long offset);
+
     /** 返回应用批次、名称、编号与启停条件后的计划数。 */
     long countJobs(@Param("scope") QueryScope scope, @Param("query") JobQueryDTO query);
 
@@ -45,6 +56,9 @@ public interface QueryMapper {
 
     /** 按尝试编号升序读取单次执行的尝试和关联消息编号。 */
     List<AttemptVO> listAttempts(@Param("executionId") long executionId);
+
+    /** 按尝试汇总输出文件并以同一 UTC 时刻判断是否已过期。 */
+    List<AttemptOutputVO> listOutputs(@Param("executionId") long executionId, @Param("now") LocalDateTime now);
 
     /** 统计批次、时间、状态及各编号匹配的待发消息。 */
     long countMessages(@Param("scope") QueryScope scope, @Param("query") MessageQueryDTO query);

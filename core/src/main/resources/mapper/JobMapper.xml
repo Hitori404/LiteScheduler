@@ -15,8 +15,25 @@
         SELECT EXISTS(SELECT 1 FROM benchmark_job WHERE job_id = #{jobId})
     </select>
 
+    <!-- 脚本绑定与核验状态受同一事务内的共享锁保护。 -->
+    <select id="lockReadyResource" resultType="long">
+        SELECT resource_id FROM program_resource
+        WHERE resource_id = #{resourceId} AND status = 'READY' FOR SHARE
+    </select>
+
+    <!-- 手动触发先锁计划，再锁请求对应的执行，重复请求即使版本已过期也返回原编号。 -->
+    <select id="lockRevision" resultType="com.xq.litescheduler.job.mapper.JobMapper$Revision">
+        SELECT version, last_edit_version FROM scheduler_job WHERE job_id = #{jobId} FOR UPDATE
+    </select>
+
+    <select id="lockManualExecution" resultType="long">
+        SELECT execution_id FROM job_execution
+        WHERE job_id = #{jobId} AND manual_request_id = #{requestId} FOR UPDATE
+    </select>
+
     <select id="listJobs" resultType="com.xq.litescheduler.job.entity.Job">
-        SELECT job_id, job_name, cron_expression, enabled, next_fire_time, version
+        SELECT job_id, job_name, cron_expression, enabled, next_fire_time, version,
+               resource_id, program_arguments, timeout_seconds, max_attempts
         FROM scheduler_job WHERE job_id > #{cursor} ORDER BY job_id LIMIT #{limit}
     </select>
 
@@ -24,7 +41,10 @@
     <update id="updateIfCurrent">
         UPDATE scheduler_job
         SET job_name = #{name}, cron_expression = #{cron}, next_fire_time = #{next},
-            enabled = #{enabled}, version = version + 1
+            enabled = #{enabled}, last_edit_version = version + 1, version = version + 1,
+            resource_id = #{settings.resourceId,jdbcType=BIGINT},
+            program_arguments = #{settings.programArguments,jdbcType=VARCHAR},
+            timeout_seconds = #{settings.timeoutSeconds,jdbcType=INTEGER}, max_attempts = #{settings.maxAttempts}
         WHERE job_id = #{current.jobId} AND version = #{current.version} AND enabled = #{current.enabled}
     </update>
 </mapper>

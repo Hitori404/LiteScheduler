@@ -30,7 +30,7 @@
     <select id="retries" resultType="com.xq.litescheduler.controller.RecoveryCandidate">
         SELECT execution_id, current_attempt AS attempt_no, next_retry_time AS due_time
         FROM job_execution WHERE shard_id = #{shard.shardId} AND status = #{status}
-          AND next_retry_time &lt;= #{deadline} AND current_attempt &lt; #{maxAttempts}
+          AND next_retry_time &lt;= #{deadline} AND current_attempt &lt; max_attempts
         <include refid="activeShard"/>
         <if test="cursor != null">
             AND (next_retry_time > #{cursor.dueTime}
@@ -52,7 +52,7 @@
 
     <!-- 分片、执行、尝试按此顺序加锁。发生冲突交给下一轮扫描，不阻塞同分片其他候选。 -->
     <select id="lockExecution" resultType="com.xq.litescheduler.controller.mapper.RecoveryMapper$LockedExecution">
-        SELECT status, next_retry_time FROM job_execution
+        SELECT status, next_retry_time, max_attempts FROM job_execution
         WHERE execution_id = #{candidate.executionId} AND shard_id = #{shard.shardId}
           AND current_attempt = #{candidate.attemptNo} FOR UPDATE SKIP LOCKED
     </select>
@@ -64,5 +64,6 @@
     <update id="advanceRetry">
         UPDATE job_execution SET status = 'WAITING', current_attempt = #{nextAttempt}, next_retry_time = NULL
         WHERE execution_id = #{executionId} AND next_retry_time &lt;= UTC_TIMESTAMP(6)
+          AND current_attempt &lt; max_attempts
     </update>
 </mapper>

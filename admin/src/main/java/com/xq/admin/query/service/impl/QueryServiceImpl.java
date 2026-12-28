@@ -8,9 +8,12 @@ import com.xq.admin.query.dto.ExecutionQueryDTO;
 import com.xq.admin.query.dto.JobQueryDTO;
 import com.xq.admin.query.dto.MessageQueryDTO;
 import com.xq.admin.query.dto.OverviewQueryDTO;
+import com.xq.admin.query.dto.ResourceQueryDTO;
 import com.xq.admin.query.enums.QueryErrorCode;
 import com.xq.admin.query.mapper.QueryMapper;
 import com.xq.admin.query.service.QueryService;
+import com.xq.admin.query.vo.AttemptOutputVO;
+import com.xq.admin.query.vo.AttemptVO;
 import com.xq.admin.query.vo.BucketVO;
 import com.xq.admin.query.vo.ExecutionDetailVO;
 import com.xq.admin.query.vo.ExecutionVO;
@@ -19,13 +22,16 @@ import com.xq.admin.query.vo.JobVO;
 import com.xq.admin.query.vo.MessageVO;
 import com.xq.admin.query.vo.OverviewVO;
 import com.xq.admin.query.vo.PageVO;
+import com.xq.admin.query.vo.ResourceVO;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,8 +51,20 @@ public class QueryServiceImpl implements QueryService {
     /** {@inheritDoc} */
     @Override
     @Transactional(readOnly = true)
+    public PageVO<ResourceVO> pageResources(ResourceQueryDTO query) {
+        validateId(query.resourceId());
+        long offset = offset(query.page(), query.size());
+        String requestId = query.requestId() == null ? null : query.requestId().toString();
+        long total = mapper.countResources(query, requestId);
+        return new PageVO<>(mapper.listResources(query, requestId, offset), total, query.page(), query.size());
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true)
     public PageVO<JobVO> pageJobs(JobQueryDTO query) {
         validateId(query.jobId());
+        validateId(query.resourceId());
         long offset = offset(query.page(), query.size());
         QueryScope scope = converter.toScope(query);
         long total = mapper.countJobs(scope, query);
@@ -88,7 +106,10 @@ public class QueryServiceImpl implements QueryService {
         validateId(executionId);
         ExecutionVO execution = mapper.getExecution(executionId)
                 .orElseThrow(() -> new BusinessException(QueryErrorCode.EXECUTION_NOT_FOUND));
-        return new ExecutionDetailVO(execution, mapper.listAttempts(executionId), "database");
+        List<AttemptVO> attempts = mapper.listAttempts(executionId);
+        List<AttemptOutputVO> outputs = execution.resourceId() == null ? List.of()
+                : mapper.listOutputs(executionId, LocalDateTime.now(ZoneOffset.UTC));
+        return new ExecutionDetailVO(execution, attempts, "database", outputs);
     }
 
     /** {@inheritDoc} */

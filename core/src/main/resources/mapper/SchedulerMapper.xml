@@ -3,13 +3,14 @@
 <mapper namespace="com.xq.litescheduler.scheduler.mapper.SchedulerMapper">
     <!-- 启动检查仅要求数据库解析实际使用的列，不读取业务记录。 -->
     <select id="checkJobColumns" resultType="long">
-        SELECT job_id, job_name, cron_expression, next_fire_time, enabled, version, shard_id
+        SELECT job_id, job_name, cron_expression, next_fire_time, enabled, version, shard_id,
+               resource_id, program_arguments, timeout_seconds, max_attempts
         FROM scheduler_job LIMIT 0
     </select>
 
     <select id="checkExecutionColumns" resultType="long">
         SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, created_at, shard_id,
-               next_retry_time
+               next_retry_time, manual_request_id, resource_id, program_arguments, timeout_seconds, max_attempts
         FROM job_execution LIMIT 0
     </select>
 
@@ -54,9 +55,13 @@
           AND #{nextFireTime} > UTC_TIMESTAMP()
     </update>
 
-    <!-- 仅在推进成功后插入。后续写入首次待发消息依赖同一连接回填的主键。 -->
+    <!-- 从本事务锁定的计划保存快照。后续写入首次待发消息依赖同一连接回填的主键。 -->
     <insert id="insertExecution" useGeneratedKeys="true" keyProperty="executionId" keyColumn="execution_id">
-        INSERT INTO job_execution (job_id, job_name, scheduled_time, status, current_attempt, shard_id, created_at)
-        VALUES (#{job.jobId}, #{job.jobName}, #{scheduledTime}, 'WAITING', 1, #{shardId}, UTC_TIMESTAMP(6))
+        INSERT INTO job_execution (job_id, job_name, scheduled_time, manual_request_id, status,
+                                   current_attempt, shard_id, created_at, resource_id, program_arguments,
+                                   timeout_seconds, max_attempts)
+        SELECT job_id, job_name, #{scheduledTime,jdbcType=TIMESTAMP}, #{requestId,jdbcType=VARCHAR},
+               'WAITING', 1, shard_id, UTC_TIMESTAMP(6), resource_id, program_arguments, timeout_seconds, max_attempts
+        FROM scheduler_job WHERE job_id = #{jobId}
     </insert>
 </mapper>

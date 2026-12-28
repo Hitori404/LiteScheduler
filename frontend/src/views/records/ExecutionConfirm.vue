@@ -40,8 +40,8 @@ async function submit() {
   <el-dialog v-if="target" append-to-body :model-value="true" :title="target.action" width="min(440px, 94vw)"
     :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy" @close="target = undefined">
     <b>执行 #{{ target.row.executionId }} · 第 {{ target.row.currentAttempt }} 次</b>
-    <p>{{ target.row.jobName }} · {{ formatTime(target.row.scheduledTime) }}</p>
-    <p v-if="target.action === '立即重试'">仅提前下次重试时间，由恢复控制器安排下一次尝试。执行编号和剩余尝试次数不变。</p>
+    <p>{{ target.row.jobName }} · {{ formatTime(target.row.triggeredAt ?? target.row.scheduledTime) }}</p>
+    <p v-if="target.action === '立即重试'">仅提前下次重试时间，由恢复控制器安排下一次尝试。执行编号和剩余尝试次数不变。含首次最多尝试 {{ target.row.maxAttempts ?? 3 }} 次。</p>
     <p v-else>终止本次执行的后续尝试。原计划不变，已有尝试、消息与业务结果均会保留。</p>
     <p v-if="disabled">当前不可提交，请先刷新执行与调度实例状态。</p>
     <template #footer>

@@ -34,6 +34,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** 接收共享队列的执行消息，按数据库处理结果手动确认本次投递。 */
 @Slf4j
@@ -45,6 +46,7 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     private final ExecutionTransaction transaction;
     private final BenchmarkEvents benchmarkEvents;
     private final BenchmarkDelivery benchmarkDelivery;
+    private final ProgramRunner runner;
 
     /**
      * 设置消息解析和执行事务。
@@ -53,14 +55,22 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param transaction 提交领取、续租及结果的事务组件
      */
     public RabbitExecutionConsumer(ObjectMapper objectMapper, ExecutionTransaction transaction) {
-        this(objectMapper, transaction, Optional.empty(), Optional.empty());
+        this(objectMapper, transaction, Optional.empty(), Optional.empty(), Optional.empty());
     }
 
-    /** 仅在启用压测时接入事件采样与投递确认，普通消息保持原消费流程。 */
-    @Autowired
+    /** 未配置程序运行容器时仍支持普通消费和压测记录。 */
     public RabbitExecutionConsumer(ObjectMapper objectMapper, ExecutionTransaction transaction,
                                    Optional<BenchmarkEvents> benchmarkEvents,
                                    Optional<BenchmarkDelivery> benchmarkDelivery) {
+        this(objectMapper, transaction, benchmarkEvents, benchmarkDelivery, Optional.empty());
+    }
+
+    /** 根据部署配置接入压测观察器、投递确认与程序运行容器。 */
+    @Autowired
+    public RabbitExecutionConsumer(ObjectMapper objectMapper, ExecutionTransaction transaction,
+                                   Optional<BenchmarkEvents> benchmarkEvents,
+                                   Optional<BenchmarkDelivery> benchmarkDelivery, Optional<ProgramRunner> runner) {
+        this.runner = runner.orElse(null);
         this.benchmarkEvents = benchmarkEvents.orElse(null);
         this.benchmarkDelivery = benchmarkDelivery.orElse(null);
         this.reader = objectMapper.reader().with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
@@ -136,7 +146,8 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     private void execute(ExecutionMessage message, Channel channel) throws IOException, InterruptedException {
         UUID deliveryToken = UUID.randomUUID();
         JobExecution jobExecution = null;
-        FutureTask<Void> work = null;
+        FutureTask<ProgramResult> work = null;
+        AtomicLong expires = new AtomicLong();
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
         ScheduledFuture<?> cancellation = null;
         try {
@@ -164,8 +175,10 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
                         TimeUnit.SECONDS.sleep(1);
                         continue;
                     }
+                    // 运行容器按 UTC 毫秒核对截止时间，先扣除数据库查询已经消耗的时间。
+                    expires.set(System.currentTimeMillis() + TimeUnit.NANOSECONDS.toMillis(remainingNanos));
                     if (work == null) {
-                        work = startWork(message, jobExecution);
+                        work = startWork(message, jobExecution, expires);
                     }
                     if (cancellation != null) {
                         cancellation.cancel(false);
@@ -198,7 +211,7 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param remainingNanos 以数据库为准的剩余纳秒数
      * @return 续租时可替换的中断计划
      */
-    private ScheduledFuture<?> cancelAtDeadline(ScheduledExecutorService timer, FutureTask<Void> work, long remainingNanos) {
+    private ScheduledFuture<?> cancelAtDeadline(ScheduledExecutorService timer, FutureTask<?> work, long remainingNanos) {
         return timer.schedule(TraceContext.wrap(new Runnable() {
             /** 中断尚未完成的任务。无入参，无返回值。 */
             @Override
@@ -211,7 +224,7 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     /** 使用本次投递凭证领取消息，返回可执行的快照。已确认尝试冲突时告警并跳过。 */
     private Optional<JobExecution> claim(ExecutionMessage message, UUID deliveryToken) {
         try {
-            return transaction.claim(message, deliveryToken);
+            return transaction.claim(message, deliveryToken, () -> runner != null && runner.ready());
         } catch (DuplicateKeyException exception) {
             if (!transaction.attemptExists(message)) {
                 throw exception;
@@ -222,32 +235,37 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     }
 
     /** 根据消息和已提交的快照启动虚拟线程，返回可中断且保留业务结果的任务。 */
-    private FutureTask<Void> startWork(ExecutionMessage message, JobExecution jobExecution) {
-        FutureTask<Void> work = new FutureTask<>(new Runnable() {
-            /** 在事务外执行一次打印。无入参，无返回值。 */
-            @Override
-            public void run() {
-                if (benchmarkEvents != null) {
-                    benchmarkEvents.start(message);
-                }
-                print(message, jobExecution);
+    private FutureTask<ProgramResult> startWork(ExecutionMessage message, JobExecution jobExecution,
+                                                AtomicLong expires) {
+        FutureTask<ProgramResult> work = new FutureTask<>(() -> {
+            if (jobExecution.resourceId() != null) {
+                // 下载和语法检查可能耗时。真正启动前再复核数据库授权，且不能扩大本地已知租期。
+                return runner.run(jobExecution, expires::get, () -> {
+                    long before = System.currentTimeMillis();
+                    long remaining = transaction.remainingLeaseMicros(message);
+                    return Math.min(expires.get(), before + TimeUnit.MICROSECONDS.toMillis(remaining));
+                });
             }
-        }, null);
+            if (benchmarkEvents != null) {
+                benchmarkEvents.start(message);
+            }
+            print(message, jobExecution);
+            return null;
+        });
         TraceContext.start(work);
         return work;
     }
 
-    /** 根据消息和业务任务等待一个续租周期，仅结果提交成功时返回 true，其他情况需重查执行权。 */
-    private boolean waitAndFinish(ExecutionMessage message, FutureTask<Void> work) throws InterruptedException {
-        Throwable failure = null;
+    /** 结果提交响应丢失后保留同一个 Future，重查租约后只重写该结果，绝不再次启动程序。 */
+    private boolean waitAndFinish(ExecutionMessage message, FutureTask<ProgramResult> work) throws InterruptedException {
         try {
-            work.get(transaction.renewalIntervalMillis(), TimeUnit.MILLISECONDS);
+            ProgramResult result = work.get(transaction.renewalIntervalMillis(), TimeUnit.MILLISECONDS);
+            return result == null ? transaction.finish(message, null) : transaction.finishProgram(message, result);
         } catch (TimeoutException | CancellationException exception) {
             return false;
         } catch (ExecutionException exception) {
-            failure = exception.getCause();
+            return transaction.finish(message, exception.getCause());
         }
-        return transaction.finish(message, failure);
     }
 
     /**

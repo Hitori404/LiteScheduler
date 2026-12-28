@@ -30,4 +30,12 @@ public class Job {
     /** 写入临时值 -1 后立即在同一事务绑定分片，查询计划无需加载内部编号。 */
     @TableField(select = false)
     private Integer shardId;
+    /** 脚本编号，模拟执行为空。 */
+    private Long resourceId;
+    /** 已校验的程序参数 JSON 数组，模拟执行为空。 */
+    private String programArguments;
+    /** 程序运行超时秒数，模拟执行为空。 */
+    private Integer timeoutSeconds;
+    /** 包含首次执行的尝试次数上限，取值为 1 至 3。 */
+    private int maxAttempts;
 }

@@ -67,7 +67,7 @@ function returnTo(id: string) {
           :aria-pressed="failureStatus === code" :type="failureStatus === code ? 'primary' : 'default'"
           @click="switchFailure(code)">{{ name }}</el-button>
       </el-button-group>
-      <span class="muted">{{ failureStatus === 'FAILED' ? '已结束，仅可查看历史' : '立即重试只会提前下次重试时间' }}</span>
+      <span class="muted">{{ failureStatus === 'FAILED' ? '已结束，仅可查看历史' : '立即重试只会提前下次重试时间，次数上限以执行快照为准' }}</span>
     </div>
     <RecordFilters :kind="kind" />
     <el-alert v-if="notice" :title="notice" :type="failed ? 'error' : 'success'" show-icon @close="notice = ''" />
@@ -108,14 +108,14 @@ function returnTo(id: string) {
         </table>
         <table v-else>
           <thead><tr>
-            <th>执行编号</th><th>任务快照</th><th>原定触发时间</th><th>状态</th><th>当前尝试</th>
+            <th>执行编号</th><th>任务快照</th><th>触发方式 / 时间</th><th>状态</th><th>当前尝试</th>
             <th v-if="failures">失败原因</th><th>下次重试时间</th><th>操作</th>
           </tr></thead>
           <tbody>
             <tr v-for="row in executionRows" :key="row.executionId">
               <td class="record-id">{{ row.executionId }}</td>
               <td><strong>{{ row.jobName }}</strong><small>计划 #{{ row.jobId }}</small></td>
-              <td>{{ formatTime(row.scheduledTime) }}</td>
+              <td>{{ row.triggerType === 'MANUAL' ? '手动' : '定时' }} · {{ formatTime(row.triggeredAt ?? row.scheduledTime) }}</td>
               <td><RecordStatus :code="row.status" /></td>
               <td>第 {{ row.currentAttempt }} 次</td>
               <td v-if="failures"><RecordError :text="row.lastError" /></td>

@@ -14,7 +14,7 @@ import java.util.Optional;
 @Mapper
 public interface RecoveryMapper {
     /** 执行行被独占时的状态与允许重试时间，非等待重试状态时间可为空。 */
-    record LockedExecution(String status, LocalDateTime nextRetryTime) {}
+    record LockedExecution(String status, LocalDateTime nextRetryTime, int maxAttempts) {}
 
     /** 固定单轮扫描的数据库 UTC 截止时间。 */
     LocalDateTime deadline();
@@ -29,7 +29,7 @@ public interface RecoveryMapper {
     /** 按下次重试时间和执行编号扫描，已耗尽尝试次数的执行不能再入队。 */
     List<RecoveryCandidate> retries(@Param("shard") ShardLease shard, @Param("deadline") LocalDateTime deadline,
                                     @Param("cursor") RecoveryCandidate cursor, @Param("limit") int limit,
-                                    @Param("status") String status, @Param("maxAttempts") int maxAttempts);
+                                    @Param("status") String status);
 
     /** 在给定执行编号区间查缺消息和已发布但长期未被领取的尝试。 */
     List<WaitingIssue> waiting(@Param("shard") ShardLease shard, @Param("cursor") long cursor,

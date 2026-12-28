@@ -51,6 +51,16 @@ class BusinessRetryTests {
     }
 
     @Test
+    @DisplayName("业务失败和恢复扫描均遵循创建执行时保存的尝试上限")
+    void respectsSnapshotLimit() {
+        Throwable failure = new IllegalStateException("执行租约超时");
+        assertThat(retry.afterAttempt(1, failure, 1).executionStatus()).isEqualTo("FAILED");
+        assertThat(retry.afterAttempt(1, failure, 2).executionStatus()).isEqualTo("RETRY_WAIT");
+        assertThat(BusinessRetry.nextAttempt("RETRY_WAIT", 1, retryTime, 2)).hasValue(2);
+        assertThat(BusinessRetry.nextAttempt("RETRY_WAIT", 2, retryTime, 2)).isEmpty();
+    }
+
+    @Test
     @DisplayName("拒绝为零的基础重试间隔")
     void requiresPositiveBaseDelay() {
         assertThatIllegalArgumentException().isThrownBy(() -> new BusinessRetry(0));

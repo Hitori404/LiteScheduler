@@ -4,6 +4,7 @@ package com.xq.admin.query.dto;
  * 计划查询条件。默认剔除压测计划，指定批次时仅查询该批次。
  *
  * @param jobId 精确计划编号，可空
+ * @param resourceId 计划引用的脚本编号，可空
  * @param keyword 计划名包含的文字，可空
  * @param enabled 启停条件，空表示不限
  * @param includeBenchmarks 是否包含压测计划，默认否
@@ -13,6 +14,7 @@ package com.xq.admin.query.dto;
  */
 public record JobQueryDTO(
         Long jobId,
+        Long resourceId,
         String keyword,
         Boolean enabled,
         Boolean includeBenchmarks,

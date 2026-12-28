@@ -4,6 +4,7 @@ import com.xq.admin.query.dto.ExecutionQueryDTO;
 import com.xq.admin.query.dto.JobQueryDTO;
 import com.xq.admin.query.dto.MessageQueryDTO;
 import com.xq.admin.query.dto.OverviewQueryDTO;
+import com.xq.admin.query.dto.ResourceQueryDTO;
 import com.xq.admin.query.service.QueryService;
 import com.xq.admin.query.vo.ExecutionDetailVO;
 import com.xq.admin.query.vo.ExecutionVO;
@@ -12,6 +13,7 @@ import com.xq.admin.query.vo.JobVO;
 import com.xq.admin.query.vo.MessageVO;
 import com.xq.admin.query.vo.OverviewVO;
 import com.xq.admin.query.vo.PageVO;
+import com.xq.admin.query.vo.ResourceVO;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.ModelAttribute;
@@ -28,6 +30,12 @@ import java.util.List;
 @RequiredArgsConstructor
 public class QueryApi {
     private final QueryService service;
+
+    /** 按编号、文件名或上传请求分页查询脚本，默认返回所有准备状态。 */
+    @GetMapping("/resources")
+    public PageVO<ResourceVO> resources(@ModelAttribute ResourceQueryDTO query) {
+        return service.pageResources(query);
+    }
 
     /** 查询计划列表，页码从 1 开始，默认每页 20 条。 */
     @GetMapping("/jobs")

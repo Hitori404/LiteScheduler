@@ -3,6 +3,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import axios, { AxiosError } from 'axios'
 import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import AttemptFiles from '@/views/records/AttemptFiles.vue'
 import Executions from '@/views/records/Executions.vue'
 import Messages from '@/views/records/Messages.vue'
 import Failures from '@/views/records/Failures.vue'
@@ -43,13 +44,68 @@ async function visit(path: string, respond: (url: URL, method: string, body?: st
   return view
 }
 
+it('只读详情区分手动受理、尝试领取和进程起止，显示真实零退出码', async () => {
+  const manual = { ...execution, scheduledTime:null, triggerType:'MANUAL', triggeredAt:'2026-12-20T16:01:00.000012Z',
+    executionMode:'PYTHON', resourceId:'9007199254740997', arguments:['上 月', ''], maxAttempts:2, timeoutSeconds:99 }
+  await visit('/executions?executionId=' + manual.executionId, url => {
+    if (url.pathname.endsWith('/' + manual.executionId)) return { ...manual, attempts:[{
+      attemptNo:1, claimedAt:manual.triggeredAt, result:'SUCCESS', nodeId:'node-b', executorId:'runner-3',
+      startedAt:'2026-12-20T16:01:02.124004Z', endedAt:'2026-12-20T16:01:03.008004Z',
+      finishedAt:'2026-12-20T16:01:03.111012Z', durationMillis:884, attemptDurationMillis:3111, exitCode:0,
+    }] }
+    return page([manual])
+  }, false)
+  const detail = document.querySelector('.detail')?.textContent
+  for (const field of ['手动受理时间', '2026-12-21 00:01:00', '9007199254740997', '上 月', '99 秒', '最多 2 次',
+    'node-b', 'runner-3', '00:01:02.124004', '00:01:03.008004', '884 毫秒', '3111 毫秒', '退出码0']) {
+    expect(detail).toContain(field)
+  }
+})
+
+it('历史结果分列纯文本预览和文件，离线、待传与过期时不提供下载', async () => {
+  const output = { attemptNo:1, collecting:false, files:[
+    { kind:'STDOUT', fileName:'stdout.log', fileId:'abc', preview:'<i>中文</i>', truncated:true, status:'EXPIRED' },
+    { kind:'STDERR', fileName:'stderr.log', fileId:'def', preview:'错误详情', status:'PENDING' },
+    { kind:'ARTIFACT', fileName:'report.csv', fileId:'ghi', incomplete:true, status:'READY' },
+  ] }
+  await visit('/executions?executionId=' + execution.executionId, ({pathname}) =>
+    pathname.endsWith('/' + execution.executionId) ? { ...execution, resourceId:'7', outputs:[output],
+      attempts:[{attemptNo:1,result:'FAILED',claimedAt:execution.scheduledTime}] } : page([execution]), false)
+  const detail = document.querySelector('.detail')!
+  for (const label of ['标准输出', '标准错误', '<i>中文</i>', '错误详情', '截断', '已过期', '待上传', '不完整', 'report.csv']) {
+    expect(detail.textContent).toContain(label)
+  }
+  expect(detail.querySelector('pre i')).toBeNull()
+  expect(detail.querySelector('a[download]')).toBeNull()
+})
+
+it('只有当前尝试未到期的文件可下载，保留长编号并在截止时隐藏下载链接', async () => {
+  vi.useFakeTimers()
+  try {
+    const file = { kind:'ARTIFACT' as const, fileName:'report.csv', fileId:'f', sizeBytes:17,
+      incomplete:false, preview:null, truncated:false, expiresAt:new Date(Date.now()+5000).toISOString() }
+    const output = { attemptNo:2, collecting:false, reason:null, files:[{ ...file, status:'PENDING' as const }] }
+    const view = mount(AttemptFiles, { props:{ execution:execution.executionId, offline:false, output } })
+    expect(view.find('a').exists()).toBe(false)
+    await view.setProps({output:{...output, files:[{...file, status:'READY'}]}})
+    expect(view.get('a').attributes('href')).toBe('/api/executions/9007199254740993/attempts/2/files/f')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(view.find('a').exists()).toBe(false)
+    expect(view.text()).toContain('已过期')
+    await view.setProps({output:{...output, files:[]}})
+    expect(view.text()).toContain('无运行产物')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('按上海原定时间筛选执行快照，保留长编号并在修改范围时回到首页', async () => {
   const view = await visit('/executions?page=2&includeBenchmarks=true', ({ pathname, searchParams: q }) =>
     pathname === '/api/executions' && q.get('page') === '1' && q.get('includeBenchmarks') === 'true'
       && q.get('from') === '2026-12-20T16:00:00.000Z' && q.get('to') === '2026-12-21T16:00:00.000Z'
       ? page([execution]) : page([]))
-  await view.get('input[aria-label="原定触发起始时间"]').setValue('2026-12-21T00:00')
-  await view.get('input[aria-label="原定触发结束时间"]').setValue('2026-12-22T00:00')
+  await view.get('input[aria-label="触发起始时间"]').setValue('2026-12-21T00:00')
+  await view.get('input[aria-label="触发结束时间"]').setValue('2026-12-22T00:00')
   await view.get('form').trigger('submit')
   await flushPromises()
   expect(view.text()).toContain('9007199254740993')
@@ -165,7 +221,7 @@ it('增加时间筛选后改走通用查询，已中止的单计划请求收到 
     return pathname === '/api/executions' && q.get('jobId') === '52' && q.get('from') === '2026-12-20T16:00:00.000Z'
       ? page([execution]) : page([])
   })
-  await view.get('input[aria-label="原定触发起始时间"]').setValue('2026-12-21T00:00')
+  await view.get('input[aria-label="触发起始时间"]').setValue('2026-12-21T00:00')
   await view.get('form').trigger('submit')
   await flushPromises()
   expect(view.text()).toContain('共 1 条')
@@ -208,11 +264,14 @@ it('重试操作依据返回的等待状态和下次重试时间，缺少时间�
   const view = await visit('/failures', () => page([
     pending,
     { ...pending, executionId: '53', currentAttempt: 2, nextRetryTime: '2026-12-20T16:03:00Z' },
+    { ...pending, executionId: '54', currentAttempt: 2, maxAttempts: 2, nextRetryTime: '2026-12-20T16:03:00Z' },
   ]))
-  const [incomplete, eligible] = view.findAll('tbody tr')
+  const [incomplete, eligible, exhausted] = view.findAll('tbody tr')
   expect(incomplete.text()).not.toContain('立即重试')
   expect(incomplete.text()).toContain('取消重试')
   expect(eligible.text()).toContain('立即重试')
+  expect(exhausted.text()).not.toContain('立即重试')
+  expect(exhausted.text()).toContain('取消重试')
 })
 
 it('立即重试仅提交确认时的尝试号一次，状态冲突后重读，最终失败只读', async () => {

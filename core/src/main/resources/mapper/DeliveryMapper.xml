@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.program.mapper.DeliveryMapper">
+    <insert id="reserve">
+        INSERT INTO attempt_output (execution_id, attempt_no, volume_id)
+        VALUES (#{executionId}, #{attemptNo}, #{volumeId})
+    </insert>
+
+    <!-- 仅收集已结束尝试的清单，禁止把其他卷暂不可见的原件判为丢失。 -->
+    <select id="listCollectable" resultType="com.xq.litescheduler.program.mapper.DeliveryMapper$Pending"
+            useCache="false">
+        SELECT a.execution_id, a.attempt_no, a.delivery_token, a.finished_at, a.exit_code, o.volume_lost
+        FROM attempt_output o JOIN job_attempt a USING (execution_id, attempt_no)
+        WHERE o.collecting AND (o.volume_id = #{volumeId} OR o.volume_lost) AND a.finished_at IS NOT NULL
+        ORDER BY a.finished_at LIMIT 100
+    </select>
+
+    <!-- 先以条件更新取得登记权，随后批量插入同一清单，两步在同一事务中提交。 -->
+    <update id="finishCollection">
+        UPDATE attempt_output SET collecting = FALSE, reason = #{reason,jdbcType=VARCHAR}
+        WHERE execution_id = #{executionId} AND attempt_no = #{attemptNo} AND collecting = TRUE
+    </update>
+
+    <insert id="insertFiles">
+        INSERT INTO attempt_file (file_id, execution_id, attempt_no, kind, file_name, bucket, object_key,
+                                  size_bytes, sha256, preview, truncated, expires_at)
+        VALUES
+        <foreach collection="entries" item="file" separator=",">
+            (#{file.fileId}, #{file.executionId}, #{file.attemptNo}, #{file.kind}, #{file.fileName},
+             #{file.bucket}, #{file.objectKey}, #{file.sizeBytes}, #{file.sha256},
+             #{file.preview,jdbcType=LONGVARCHAR}, #{file.truncated}, #{file.expiresAt})
+        </foreach>
+    </insert>
+
+    <!-- 依据执行编号和尝试号共同定位投递凭证，避免重试覆盖上一轮的原件。 -->
+    <sql id="delivery">
+        SELECT f.file_id, f.kind, f.bucket, f.object_key, f.file_name, f.size_bytes, f.sha256,
+               a.delivery_token, o.volume_lost, f.expires_at
+        FROM attempt_file f
+        JOIN attempt_output o ON o.execution_id = f.execution_id AND o.attempt_no = f.attempt_no
+        JOIN job_attempt a ON a.execution_id = f.execution_id AND a.attempt_no = f.attempt_no
+    </sql>
+
+    <select id="listPending" resultType="com.xq.litescheduler.program.mapper.DeliveryMapper$Delivery"
+            useCache="false">
+        <include refid="delivery"/>
+        WHERE f.status = 'PENDING' AND f.expires_at > UTC_TIMESTAMP(6)
+          AND (o.volume_id = #{volumeId} OR o.volume_lost)
+        ORDER BY f.expires_at, f.file_id LIMIT 128
+    </select>
+
+    <update id="markDamaged">
+        UPDATE attempt_file SET status = 'DAMAGED' WHERE file_id = #{fileId} AND status = 'PENDING'
+    </update>
+
+    <!-- 对象访问不在数据库事务中，回写时须复核状态和期限。 -->
+    <update id="updateStatus">
+        UPDATE attempt_file SET status = #{status}
+        WHERE file_id = #{fileId} AND status = 'PENDING' AND expires_at > UTC_TIMESTAMP(6)
+    </update>
+
+    <update id="retryObjectCleanup">
+        UPDATE attempt_file SET object_clean = FALSE WHERE file_id = #{fileId} AND expires_at &lt;= UTC_TIMESTAMP(6)
+    </update>
+
+    <select id="listLocalCleanup" resultType="com.xq.litescheduler.program.mapper.DeliveryMapper$Delivery"
+            useCache="false">
+        <include refid="delivery"/>
+        WHERE (o.volume_id = #{volumeId} OR o.volume_lost) AND NOT f.local_clean
+          AND (f.status IN ('READY', 'LOST', 'EXPIRED') OR f.expires_at &lt;= UTC_TIMESTAMP(6))
+        LIMIT 256
+    </select>
+
+    <update id="markLocalClean">
+        UPDATE attempt_file SET local_clean = TRUE WHERE file_id = #{fileId}
+    </update>
+
+    <update id="expireFiles">
+        UPDATE attempt_file SET status = 'EXPIRED' WHERE status &lt;> 'EXPIRED' AND expires_at &lt;= UTC_TIMESTAMP(6)
+    </update>
+
+    <select id="listObjectCleanup" resultType="com.xq.litescheduler.program.mapper.DeliveryMapper$Delivery"
+            useCache="false">
+        <include refid="delivery"/>
+        WHERE f.status = 'EXPIRED' AND NOT f.object_clean LIMIT 128
+    </select>
+
+    <update id="markObjectClean">
+        UPDATE attempt_file SET object_clean = TRUE WHERE file_id = #{fileId}
+    </update>
+</mapper>
