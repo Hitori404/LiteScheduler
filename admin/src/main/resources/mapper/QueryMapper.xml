@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.admin.query.mapper.QueryMapper">
+    <!-- 指定批次时只看该批次，即使默认排除了压测记录。列表和计数必须共享过滤条件。 -->
+    <sql id="batchFilter">
+        <choose>
+            <when test="scope.batchId != null">AND b.batch_id = #{scope.batchId}</when>
+            <when test="!scope.includeBenchmarks">AND b.batch_id IS NULL</when>
+        </choose>
+    </sql>
+
+    <sql id="jobs">
+        FROM scheduler_job j LEFT JOIN benchmark_job b ON b.job_id = j.job_id
+        <where>
+            <include refid="batchFilter"/>
+            <if test="query.jobId != null">AND j.job_id = #{query.jobId}</if>
+            <if test="query.enabled != null">AND j.enabled = #{query.enabled}</if>
+            <if test="query.keyword != null">AND LOCATE(#{query.keyword}, j.job_name) > 0</if>
+        </where>
+    </sql>
+
+    <select id="countJobs" resultType="long">
+        SELECT COUNT(*) <include refid="jobs"/>
+    </select>
+
+    <select id="listJobs" resultType="com.xq.admin.query.vo.JobVO">
+        SELECT j.job_id, j.job_name, j.cron_expression, j.enabled, j.next_fire_time, j.version, j.shard_id, b.batch_id
+        <include refid="jobs"/>
+        ORDER BY j.job_id LIMIT #{query.size} OFFSET #{offset}
+    </select>
+
+    <select id="existsJob" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM scheduler_job WHERE job_id = #{jobId})
+    </select>
+
+    <!-- 与调度节点共用严格小于的执行编号游标，切换数据源时不按触发时间重新分页。 -->
+    <select id="listHistory" resultType="com.xq.admin.query.vo.HistoryEntryVO">
+        SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, next_retry_time
+        FROM job_execution
+        WHERE job_id = #{jobId}
+        <if test="beforeExecutionId != null">AND execution_id &lt; #{beforeExecutionId}</if>
+        ORDER BY execution_id DESC LIMIT #{limit}
+    </select>
+
+    <!-- 后续尝试成功也需要展示最近的失败原因。单值子查询避免重复执行记录。 -->
+    <sql id="executionFields">
+        SELECT e.execution_id, e.job_id, e.job_name, e.scheduled_time, e.status,
+               e.current_attempt, e.next_retry_time, b.batch_id,
+               (SELECT a.error_message FROM job_attempt a
+                 WHERE a.execution_id = e.execution_id AND a.result = 'FAILED'
+                 ORDER BY a.attempt_no DESC LIMIT 1) AS last_error
+    </sql>
+
+    <sql id="executionTables">
+        FROM job_execution e LEFT JOIN benchmark_job b ON b.job_id = e.job_id
+    </sql>
+
+    <sql id="executionRange">
+        <include refid="batchFilter"/>
+        <if test="scope.from != null">AND e.scheduled_time >= #{scope.from}</if>
+        <if test="scope.to != null">AND e.scheduled_time &lt; #{scope.to}</if>
+    </sql>
+
+    <sql id="executions">
+        <include refid="executionTables"/>
+        <where>
+            <include refid="executionRange"/>
+            <if test="query.jobId != null">AND e.job_id = #{query.jobId}</if>
+            <if test="query.executionId != null">AND e.execution_id = #{query.executionId}</if>
+            <if test="query.status != null and !query.status.isEmpty()">
+                AND e.status IN
+                <foreach collection="query.status" item="status" open="(" close=")" separator=",">
+                    #{status}
+                </foreach>
+            </if>
+            <if test="query.executorId != null">
+                AND EXISTS (SELECT 1 FROM job_attempt a
+                            WHERE a.execution_id = e.execution_id AND a.executor_id = #{query.executorId})
+            </if>
+        </where>
+    </sql>
+
+    <select id="countExecutions" resultType="long">
+        SELECT COUNT(*) <include refid="executions"/>
+    </select>
+
+    <select id="listExecutions" resultType="com.xq.admin.query.vo.ExecutionVO">
+        <include refid="executionFields"/>
+        <include refid="executions"/>
+        ORDER BY e.scheduled_time DESC, e.execution_id DESC LIMIT #{query.size} OFFSET #{offset}
+    </select>
+
+    <select id="getExecution" resultType="com.xq.admin.query.vo.ExecutionVO">
+        <include refid="executionFields"/>
+        <include refid="executionTables"/>
+        WHERE e.execution_id = #{executionId}
+    </select>
+
+    <select id="listAttempts" resultType="com.xq.admin.query.vo.AttemptVO">
+        SELECT a.attempt_no, a.claimed_at, a.finished_at, a.result, a.error_message, a.executor_id, o.message_id
+        FROM job_attempt a LEFT JOIN job_outbox o ON o.execution_id = a.execution_id AND o.attempt_no = a.attempt_no
+        WHERE a.execution_id = #{executionId} ORDER BY a.attempt_no
+    </select>
+
+    <sql id="messages">
+        FROM job_outbox o LEFT JOIN job_execution e ON e.execution_id = o.execution_id
+        LEFT JOIN benchmark_job b ON b.job_id = e.job_id
+        <where>
+            <include refid="batchFilter"/>
+            <if test="query.messageId != null">AND o.message_id = #{query.messageId}</if>
+            <if test="query.executionId != null">AND o.execution_id = #{query.executionId}</if>
+            <if test="query.attemptNo != null">AND o.attempt_no = #{query.attemptNo}</if>
+            <if test="query.status != null and !query.status.isEmpty()">
+                AND o.status IN
+                <foreach collection="query.status" item="status" open="(" close=")" separator=",">
+                    #{status}
+                </foreach>
+            </if>
+            <if test="scope.from != null">AND o.created_at >= #{scope.from}</if>
+            <if test="scope.to != null">AND o.created_at &lt; #{scope.to}</if>
+        </where>
+    </sql>
+
+    <select id="countMessages" resultType="long">
+        SELECT COUNT(*) <include refid="messages"/>
+    </select>
+
+    <select id="listMessages" resultType="com.xq.admin.query.vo.MessageVO">
+        SELECT o.message_id, o.execution_id, o.attempt_no, o.status, o.failure_count, o.last_error,
+               o.created_at, o.next_send_at, o.sent_at, b.batch_id
+        <include refid="messages"/>
+        ORDER BY o.message_id DESC LIMIT #{query.size} OFFSET #{offset}
+    </select>
+
+    <!-- 以请求起点为基准分桶，不按数据库会话时区取整。桶边界与下钻列表共用同一时间区间。 -->
+    <select id="countByBucket" resultType="com.xq.admin.query.bo.StatusCount">
+        SELECT FLOOR(TIMESTAMPDIFF(SECOND, CAST(#{scope.from} AS DATETIME(6)), e.scheduled_time) / #{seconds}) AS slot,
+               e.status, COUNT(*) AS amount
+        <include refid="executionTables"/>
+        <where><include refid="executionRange"/></where>
+        GROUP BY slot, e.status
+    </select>
+
+    <select id="countAllJobs" resultType="long">
+        SELECT COUNT(*) FROM scheduler_job j LEFT JOIN benchmark_job b ON b.job_id = j.job_id
+        <where><include refid="batchFilter"/></where>
+    </select>
+
+    <select id="countRetryWaiting" resultType="long">
+        SELECT COUNT(*) <include refid="executionTables"/>
+        WHERE e.status = 'RETRY_WAIT' <include refid="batchFilter"/>
+    </select>
+
+    <select id="listRecentExecutions" resultType="com.xq.admin.query.vo.ExecutionVO">
+        <include refid="executionFields"/>
+        <include refid="executionTables"/>
+        <where><include refid="executionRange"/></where>
+        ORDER BY e.scheduled_time DESC, e.execution_id DESC LIMIT 10
+    </select>
+</mapper>

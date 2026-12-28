@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.deployment.mapper.DeploymentMapper">
+    <select id="isActive" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM scheduler_node n JOIN leader_lease l ON l.lease_id = 1
+                       WHERE n.node_id = #{nodeId}
+                         AND n.heartbeat_at > UTC_TIMESTAMP(6) - INTERVAL #{leaseSeconds} SECOND
+                         AND l.owner_id IS NOT NULL AND l.lease_until > UTC_TIMESTAMP(6))
+    </select>
+</mapper>

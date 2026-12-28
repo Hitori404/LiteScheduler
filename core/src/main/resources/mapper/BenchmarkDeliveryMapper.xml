@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.messaging.mapper.BenchmarkDeliveryMapper">
+    <!-- 仅锁定持有当前凭证的待发消息，返回是否属于压测。凭证失效时为空。 -->
+    <select id="lockClaim" resultType="boolean" useCache="false">
+        SELECT b.job_id IS NOT NULL
+        FROM job_outbox o JOIN job_execution e USING (execution_id)
+        LEFT JOIN benchmark_job b USING (job_id)
+        WHERE o.message_id = #{claim.messageId} AND o.status = 'CLAIMED' AND o.claim_token = #{claim.claimToken}
+        FOR UPDATE OF o
+    </select>
+
+    <!-- 发布前登记本轮投递，未确认的投递将阻止批次清理。 -->
+    <insert id="recordDelivery">
+        INSERT INTO benchmark_delivery (message_id, claim_token) VALUES (#{claim.messageId}, #{claim.claimToken})
+    </insert>
+
+    <!-- 按消息和领取凭证幂等登记消费确认，避免覆盖其他投递。 -->
+    <update id="markAcknowledged">
+        UPDATE benchmark_delivery SET acked_at = UTC_TIMESTAMP(6)
+        WHERE message_id = #{messageId} AND claim_token = #{token} AND acked_at IS NULL
+    </update>
+</mapper>

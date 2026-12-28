@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.job.mapper.ScheduleTimeMapper">
+    <!-- 同一事务中多次计算计划时也要重新读取时钟。 -->
+    <select id="getUtcTime" resultType="java.time.LocalDateTime" useCache="false" flushCache="true">
+        SELECT UTC_TIMESTAMP()
+    </select>
+</mapper>

@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.executor.mapper.ExecutionMapper">
+    <!-- 校验执行、尝试与消息表所需的列，不读取业务数据。 -->
+    <select id="checkSchema" resultType="long" useCache="false">
+        SELECT e.execution_id, e.job_id, e.job_name, e.scheduled_time, e.status, e.current_attempt,
+               e.shard_id, e.next_retry_time, a.execution_id, a.attempt_no, a.shard_id, a.executor_id,
+               a.delivery_token, a.claimed_at, a.lease_until, a.max_run_until, a.finished_at, a.result, a.error_message,
+               o.message_id, o.execution_id, o.attempt_no
+        FROM job_execution e, job_attempt a, job_outbox o LIMIT 0
+    </select>
+
+    <!-- 核验同一消息、执行、尝试的三个编号。 -->
+    <select id="matchesOutbox" resultType="boolean" useCache="false">
+        SELECT EXISTS (SELECT 1 FROM job_outbox
+                       WHERE message_id = #{message.messageId} AND execution_id = #{message.executionId} AND attempt_no = #{message.attemptNo})
+    </select>
+
+    <!-- 只有当前尝试仍在等待时才可领取，返回受影响行数。 -->
+    <update id="claimWaiting">
+        UPDATE job_execution SET status = 'RUNNING'
+        WHERE execution_id = #{message.executionId} AND status = 'WAITING' AND current_attempt = #{message.attemptNo}
+    </update>
+
+    <!-- 竞争失败后锁定执行并重查状态，记录缺失时为空。 -->
+    <select id="lockWaiting" resultType="boolean" useCache="false">
+        SELECT status = 'WAITING' AND current_attempt = #{message.attemptNo}
+        FROM job_execution WHERE execution_id = #{message.executionId} FOR UPDATE
+    </select>
+
+    <!-- 仅对本实例同一次投递的未结束尝试允许恢复执行快照。 -->
+    <select id="hasDelivery" resultType="boolean" useCache="false">
+        SELECT EXISTS (SELECT 1 FROM job_attempt
+                       WHERE execution_id = #{message.executionId} AND attempt_no = #{message.attemptNo} AND executor_id = #{executorId}
+                         AND delivery_token = #{deliveryToken} AND finished_at IS NULL)
+    </select>
+
+    <!-- 同一数据库时刻生成两个期限，首次租约不超过总运行期限。 -->
+    <insert id="insertAttempt">
+        INSERT INTO job_attempt (execution_id, attempt_no, shard_id, executor_id, delivery_token,
+                                 claimed_at, lease_until, max_run_until)
+        SELECT execution_id, current_attempt, shard_id, #{executorId}, #{deliveryToken}, UTC_TIMESTAMP(6),
+               UTC_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND, UTC_TIMESTAMP(6) + INTERVAL #{maxRunSeconds} SECOND
+        FROM job_execution WHERE execution_id = #{executionId}
+    </insert>
+
+    <!-- 按执行编号读取调度时保留的原始计划与 UTC 时间。 -->
+    <select id="findSnapshot" resultType="com.xq.litescheduler.executor.mapper.ExecutionMapper$Snapshot" useCache="false">
+        SELECT job_id, job_name, scheduled_time FROM job_execution WHERE execution_id = #{executionId}
+    </select>
+
+    <!-- 领取事务回滚后按执行编号和尝试号复核是否存在。 -->
+    <select id="attemptExists" resultType="boolean" useCache="false">
+        SELECT EXISTS (SELECT 1 FROM job_attempt WHERE execution_id = #{message.executionId} AND attempt_no = #{message.attemptNo})
+    </select>
+
+    <!-- 先锁定执行，要求本轮尝试正在运行。 -->
+    <select id="lockRunning" resultType="boolean" useCache="false">
+        SELECT status = 'RUNNING' AND current_attempt = #{message.attemptNo}
+        FROM job_execution WHERE execution_id = #{message.executionId} FOR UPDATE
+    </select>
+
+    <!-- 再锁定尝试并检查实例归属，此时尚不判断期限。 -->
+    <select id="lockOwnedAttempt" resultType="boolean" useCache="false">
+        SELECT executor_id = #{executorId} AND finished_at IS NULL
+        FROM job_attempt WHERE execution_id = #{message.executionId} AND attempt_no = #{message.attemptNo} FOR UPDATE
+    </select>
+
+    <!-- 基于数据库时钟返回两个期限中较短者的剩余微秒数。 -->
+    <select id="remainingLeaseMicros" resultType="long" useCache="false">
+        SELECT GREATEST(0, TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), LEAST(a.lease_until, a.max_run_until)))
+        FROM job_execution e JOIN job_attempt a
+          ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
+        WHERE e.execution_id = #{message.executionId} AND e.status = 'RUNNING' AND a.attempt_no = #{message.attemptNo}
+          AND a.executor_id = #{executorId} AND a.finished_at IS NULL
+    </select>
+
+    <!-- 锁后按当前时间续租，不得越过最长运行期限或复活过期尝试。 -->
+    <update id="renew">
+        UPDATE job_attempt
+        SET lease_until = LEAST(max_run_until, UTC_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND)
+        WHERE execution_id = #{message.executionId} AND attempt_no = #{message.attemptNo}
+          AND lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)
+    </update>
+
+    <!-- 正常结束和超时恢复使用互斥的租约条件，错误信息最多保存 512 字符。 -->
+    <update id="finishAttempt">
+        UPDATE job_attempt SET finished_at = UTC_TIMESTAMP(6), result = #{result}, error_message = LEFT(#{error,jdbcType=VARCHAR}, 512)
+        WHERE execution_id = #{executionId} AND attempt_no = #{attemptNo} AND finished_at IS NULL AND
+        <choose>
+            <when test="timedOut">lease_until &lt;= UTC_TIMESTAMP(6)</when>
+            <otherwise>lease_until > UTC_TIMESTAMP(6) AND max_run_until > UTC_TIMESTAMP(6)</otherwise>
+        </choose>
+    </update>
+
+    <!-- 根据尝试结束时间安排重试，无重试时保留空值。执行更新未命中须回滚尝试结果。 -->
+    <update id="finishExecution">
+        UPDATE job_execution e JOIN job_attempt a
+          ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
+        SET e.status = #{status}, e.next_retry_time = TIMESTAMPADD(MICROSECOND, #{retryDelayMicros,jdbcType=BIGINT}, a.finished_at)
+        WHERE e.execution_id = #{executionId} AND e.status = 'RUNNING' AND e.current_attempt = #{attemptNo}
+    </update>
+</mapper>
