@@ -17,7 +17,7 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
-import java.util.Map;
+import java.util.HashMap;
 import java.util.function.LongSupplier;
 
 /** 每次尝试只提交一次。通道断开后不重新提交，也不把存储位置或管理凭据发给运行容器。 */
@@ -60,8 +60,12 @@ public class ProgramRunner {
                 if (Thread.currentThread().isInterrupted()) throw new IOException();
                 connection.connect(socket);
                 var out = new DataOutputStream(Channels.newOutputStream(connection));
-                var meta = json.writeValueAsBytes(Map.of("name", script.fileName(), "size", script.sizeBytes(),
-                        "arguments", json.readTree(job.programArguments())));
+                var fields = new HashMap<String, Object>();
+                fields.put("name", script.fileName());
+                fields.put("size", script.sizeBytes());
+                fields.put("arguments", json.readTree(job.programArguments()));
+                if (job.stageId() != null) fields.put("stageId", job.stageId());
+                var meta = json.writeValueAsBytes(fields);
                 out.writeLong(lease.getAsLong());
                 out.writeInt(meta.length);
                 out.write(meta);

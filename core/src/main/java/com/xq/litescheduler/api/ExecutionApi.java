@@ -48,17 +48,26 @@ public class ExecutionApi {
                 """).params(jobId, beforeExecutionId, beforeExecutionId, limit).query(ExecutionView.class).list();
     }
 
+    @Transactional(readOnly = true)
+    public ExecutionDetails Get(long executionId) {
+        return Get(executionId, null);
+    }
+
     /** 按编号读取同一事务快照下的执行和各次处理结果。 */
     @GetMapping("/executions/{executionId}")
     @Transactional(readOnly = true)
-    public ExecutionDetails Get(@PathVariable long executionId) {
+    public ExecutionDetails Get(@PathVariable long executionId,
+                                @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
         ExecutionView execution = Read(executionId, false);
         List<AttemptView> attempts = jdbcClient.sql("""
                 SELECT attempt_no, claimed_at, finished_at, result, error_message,
                        executor_id, node_id, exit_code, started_at, ended_at
                 FROM job_attempt WHERE execution_id = ? ORDER BY attempt_no
                 """).param(executionId).query(AttemptView.class).list();
-        return new ExecutionDetails(execution, attempts);
+        // 保留原有实例诊断接口，只有管理服务可以附带两路日志和文件清单。
+        if (supplied == null || execution.resourceId() == null) return new ExecutionDetails(execution, attempts, List.of());
+        AdminAccess.require(token, supplied);
+        return new ExecutionDetails(execution, attempts, AttemptOutput.read(jdbcClient, executionId));
     }
 
     /** 只提前本轮重试的允许时间，下一次尝试和消息仍由持有分片的恢复控制器安排。 */

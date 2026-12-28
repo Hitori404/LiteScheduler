@@ -155,7 +155,7 @@ class QueryApi {
         }
     }
 
-    record Detail(@JsonUnwrapped Execution execution, List<Attempt> attempts, String source) {}
+    record Detail(@JsonUnwrapped Execution execution, List<Attempt> attempts, String source, List<AttemptOutput> outputs) {}
 
     @GetMapping("/executions/{id}")
     Detail detail(@PathVariable long id) {
@@ -170,7 +170,8 @@ class QueryApi {
                 FROM job_attempt a LEFT JOIN job_outbox o ON o.execution_id = a.execution_id AND o.attempt_no = a.attempt_no
                 WHERE a.execution_id = ? ORDER BY a.attempt_no
                 """).param(id).query(Attempt.class).list();
-        return new Detail(execution, attempts, "database");
+        return new Detail(execution, attempts, "database",
+                execution.resourceId() == null ? List.of() : AttemptOutput.read(jdbc, id));
     }
 
     private static final String MESSAGES = """

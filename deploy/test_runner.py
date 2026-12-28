@@ -8,6 +8,7 @@ import struct
 import sys
 import time
 import unittest
+import uuid
 
 
 def receive(client, n):
@@ -24,9 +25,12 @@ def deadline(seconds):
     return struct.pack("!q", int((time.time() + seconds) * 1000))
 
 
-def execute(script, args=(), budget=4, disconnect=False, renew=False, name="日报.py"):
+def execute(script, args=(), budget=4, disconnect=False, renew=False, name="日报.py", stage_id=None):
     source = script.encode()
-    meta = json.dumps(dict(size=len(source), arguments=args, name=name), ensure_ascii=False).encode()
+    fields = dict(size=len(source), arguments=args, name=name)
+    if stage_id:
+        fields["stageId"] = stage_id
+    meta = json.dumps(fields, ensure_ascii=False).encode()
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(8)
         client.connect("/run/lite/runner.sock")
@@ -49,6 +53,24 @@ def execute(script, args=(), budget=4, disconnect=False, renew=False, name="日�
 @unittest.skipUnless(sys.platform == "linux" and os.getuid() == 10001
                      and os.getenv("LITE_RUNNER_IT") == "1", "仅在专用的 Python 运行容器中执行")
 class RunnerTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("LITE_RUNNER_SMALL_STAGE") == "1", "需要专用的 2 MiB 临时暂存卷")
+    def test_full_volume_keeps_exit_status_and_logs(self):
+        token = str(uuid.uuid4())
+        directory = Path("/stage") / token
+        script = """
+from pathlib import Path
+print("OK")
+Path("output/large").write_bytes(b"x" * (3 * 1024 * 1024))
+"""
+        self.assertEqual(execute(script, stage_id=token)["exitCode"], 0)
+        deadline = time.monotonic() + 5
+        while (directory / "writing").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertIn("空间不足", manifest["reason"])
+        self.assertEqual([f["kind"] for f in manifest["files"]], ["STDOUT", "STDERR"])
+        self.assertEqual(manifest["files"][0]["preview"], "OK\n")
+
     def test_idle_probe_does_not_start_an_attempt(self):
         for _ in range(2):
             with socket.socket(socket.AF_UNIX) as client:
@@ -81,6 +103,7 @@ assert sys.argv[1:] == ["中文 参数", "", "--help", "$(echo unsafe)"]
 assert os.getuid() != 0 and os.getuid() != 10001
 assert not os.getenv("HOME") and not os.getenv("PATH")
 assert pathlib.Path("output").is_dir()
+assert not os.access("/stage",os.R_OK) and not os.access("/stage",os.W_OK)
 for item in ["db-client", "mq-client", "program-client", "docker.sock", "lite/runner.sock"]:
     assert not os.access("/run/" + item, os.R_OK)
 pathlib.Path("temporary").write_text("private")

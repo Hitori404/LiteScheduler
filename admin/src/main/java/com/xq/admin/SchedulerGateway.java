@@ -91,6 +91,39 @@ public class SchedulerGateway {
         throw new ResponseStatusException(SERVICE_UNAVAILABLE, "暂无就绪的调度实例，请检查集群状态");
     }
 
+    void download(String path, jakarta.servlet.http.HttpServletResponse target) throws IOException {
+        if (token.isBlank()) throw new ResponseStatusException(SERVICE_UNAVAILABLE, "管理服务凭据未配置");
+        for (int port : ports) {
+            String base = "http://127.0.0.1:" + port;
+            if (!ready(base)) continue;
+            var request = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofMinutes(2))
+                    .header("X-Admin-Token", token).build();
+            HttpResponse<InputStream> response;
+            try {
+                response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ResponseStatusException(BAD_GATEWAY, "下载已中断");
+            } catch (IOException unavailable) {
+                continue;
+            }
+            try (var input = response.body()) {
+                int code = response.statusCode();
+                if (code != 200) {
+                    throw new ResponseStatusException(code >= 400 ? HttpStatusCode.valueOf(code) : BAD_GATEWAY,
+                            code == 410 ? "文件已过期" : "文件不可用，请刷新详情");
+                }
+                target.setContentType("application/octet-stream");
+                target.setHeader("Content-Disposition", response.headers().firstValue("Content-Disposition")
+                        .orElse("attachment"));
+                response.headers().firstValueAsLong("Content-Length").ifPresent(target::setContentLengthLong);
+                input.transferTo(target.getOutputStream());
+                return;
+            }
+        }
+        throw new ResponseStatusException(SERVICE_UNAVAILABLE, "暂无就绪的调度实例");
+    }
+
     private boolean ready(String base) {
         var request = HttpRequest.newBuilder(URI.create(base + "/ready"))
                 .timeout(Duration.ofMillis(900)).build();

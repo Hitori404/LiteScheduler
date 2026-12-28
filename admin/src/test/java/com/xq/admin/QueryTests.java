@@ -54,8 +54,32 @@ class QueryTests {
                     timeout_seconds INT, max_attempts INT DEFAULT 3);
                 ALTER TABLE job_execution ADD (created_at DATETIME(6), resource_id BIGINT, program_arguments VARCHAR,
                     timeout_seconds INT, max_attempts INT DEFAULT 3);
+                CREATE TABLE attempt_output (execution_id BIGINT, attempt_no INT, collecting BOOLEAN, reason VARCHAR);
+                CREATE TABLE attempt_file (execution_id BIGINT, attempt_no INT, file_id VARCHAR, kind VARCHAR,
+                    file_name VARCHAR, size_bytes BIGINT, preview VARCHAR, truncated BOOLEAN, status VARCHAR,
+                    expires_at DATETIME, object_key VARCHAR);
                 ALTER TABLE job_attempt ADD (node_id VARCHAR, exit_code INT, started_at DATETIME(6), ended_at DATETIME(6))
                 """).update();
+    }
+
+    @Test
+    void historyKeepsPlainPreviewsAndHidesExpiredFilesAndKeys() throws Exception {
+        jdbc.sql("""
+                UPDATE job_execution SET resource_id=7 WHERE execution_id=42;
+                INSERT INTO attempt_output VALUES (42,1,FALSE,NULL);
+                INSERT INTO attempt_file VALUES
+                  (42,1,'file-1','STDERR','stderr.log',80000,'<b>日志</b>',TRUE,'READY','2020-01-01','private'),
+                  (42,1,'file-2','ARTIFACT','report.csv',15,NULL,FALSE,'PENDING','2099-01-01','private'),
+                  (43,1,'wrong','STDERR','stderr.log',42,NULL,FALSE,'READY','2099-01-01','private')
+                """).update();
+        read("/api/executions/42").andExpect(status().isOk())
+                .andExpect(jsonPath("$.outputs[0].files.length()").value(2))
+                .andExpect(jsonPath("$.outputs[0].files[0].preview").value("<b>日志</b>"))
+                .andExpect(jsonPath("$.outputs[0].files[0].truncated").value(true))
+                .andExpect(jsonPath("$.outputs[0].files[0].status").value("EXPIRED"))
+                .andExpect(jsonPath("$.outputs[0].files[1].status").value("PENDING"))
+                .andExpect(jsonPath("$.outputs[0].files[1].incomplete").value(true))
+                .andExpect(jsonPath("$.outputs[0].files[1].objectKey").doesNotExist());
     }
 
     @Test

@@ -1,7 +1,11 @@
 """One trusted script per runner. The supervisor is PID 1 in its own Linux PID namespace."""
 
 import contextlib
+import errno
+import hashlib
 import json
+import stat
+import uuid
 import os
 from pathlib import Path
 import select
@@ -17,6 +21,11 @@ CONTROL = Path("/run/lite")
 SOCKET = CONTROL / "runner.sock"
 WORK = Path("/work")
 SCRIPT_USER = 65532
+STAGE = Path("/stage")
+MAX_BYTES = int(os.getenv("LITE_ARTIFACT_BYTES", 100 * 1024 * 1024))
+MAX_FILES = int(os.getenv("LITE_ARTIFACT_FILES", 1000))
+if min(MAX_BYTES, MAX_FILES) <= 0:
+    raise SystemExit("invalid artifact limits")
 
 
 def remaining(limit):
@@ -68,12 +77,12 @@ def clean_children(process):
     raise SystemExit("runner cannot guarantee a clean workspace")
 
 
-def process(connection, limit, directory, command):
+def process(connection, limit, directory, command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
     remaining(limit)
     child = subprocess.Popen([sys.executable, "-I", "-B", "-S", *command],
                              user=SCRIPT_USER, group=SCRIPT_USER, extra_groups=[], env={},
                              cwd=directory, start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             stdout=stdout, stderr=stderr)
     started = time.time_ns() // 1000
     try:
         # Observe process exit immediately, including for scripts shorter than the lease heartbeat.
@@ -93,6 +102,102 @@ def process(connection, limit, directory, command):
             clean_children(child)
         except OSError:
             raise SystemExit("runner cannot confirm process cleanup") from None
+
+
+def artifacts(output, inode):
+    # All child processes have already been reaped. Never traverse a replacement root or a linked directory.
+    if not output.exists() or output.is_symlink() or output.stat().st_ino != inode:
+        return [], None
+    files, size = [], 0
+    pending = [output]
+    while pending:
+        for path in pending.pop().iterdir():
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == SCRIPT_USER:
+                name = str(path.relative_to(output))
+                if len(name) > 4096 or "\\" in name or not name.isprintable():
+                    continue
+                size += info.st_size
+                files.append((path, "ARTIFACT", name))
+                if len(files) > MAX_FILES:
+                    return [], f"运行产物超过 {MAX_FILES} 个文件"
+                if size > MAX_BYTES:
+                    return [], f"运行产物超过 {MAX_BYTES} 字节"
+    return files, None
+
+
+@contextlib.contextmanager
+def staged_file(target):
+    stream = target.open("xb")
+    try:
+        with stream:
+            yield stream
+    except OSError:
+        # Free the partial copy before writing the failure reason and the other files' metadata.
+        target.unlink(missing_ok=True)
+        raise
+
+
+def save_file(stage, path, kind, name):
+    file_id = str(uuid.uuid4())
+    target = stage / file_id
+    digest = hashlib.sha256()
+    with path.open("rb") as src, staged_file(target) as dst:
+        while block := src.read(65536):
+            dst.write(block)
+            digest.update(block)
+        size = dst.tell()
+        dst.flush()
+        os.fsync(dst.fileno())
+        os.fchown(dst.fileno(), 10001, 10001)
+        record = dict(fileId=file_id, kind=kind, fileName=name, sizeBytes=size, sha256=digest.hexdigest(),
+                      preview=None, truncated=False)
+        if kind != "ARTIFACT":
+            src.seek(max(0, size - 65536))
+            tail = src.read(65536)
+            if size > 65536:
+                # Only the leading bytes of a split UTF-8 code point can be outside the window.
+                start = 0
+                while start < min(3, len(tail)) and tail[start] & 0xc0 == 0x80:
+                    start += 1
+                tail = tail[start:]
+            record.update(preview=tail.decode("utf-8", errors="replace"), truncated=size > 65536)
+        return record
+
+
+def collect(stage, output, inode, logs):
+    records, reason = [], None
+    try:
+        for path, kind in zip(logs, ("STDOUT", "STDERR")):
+            records.append(save_file(stage, path, kind, kind.lower() + ".log"))
+        files, reason = artifacts(output, inode)
+        for file in files:
+            records.append(save_file(stage, *file))
+    except OSError as error:
+        reason = "暂存空间不足" if error.errno == errno.ENOSPC else "文件收集或暂存失败"
+    # The manifest is the commit point. Filenames from the script are never used as storage keys.
+    temp = stage / "manifest.tmp"
+    with temp.open("w", encoding="utf-8") as stream:
+        json.dump(dict(files=records, reason=reason), stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.fchown(stream.fileno(), 10001, 10001)
+    temp.replace(stage / "manifest.json")
+
+
+def prepare_stage(token):
+    if not token or str(uuid.UUID(token)) != token:
+        return None
+    stage = STAGE / token
+    try:
+        stage.mkdir()
+        os.chown(stage, 10001, 10001)
+        (stage / "writing").touch()
+        return stage
+    except OSError:
+        return None
 
 
 def execute(connection, directory, limit):
@@ -123,9 +228,28 @@ def execute(connection, directory, limit):
     code, _, _, limit = process(connection, limit, directory, ["-c", check, entry])
     if code != 0:
         return {"error": "INVALID_ENTRY" if code == 1 else "PREPARE_FAILED"}
-    limit = lease(connection, limit, b"G")
-    code, start, end, _ = process(connection, limit, directory, [entry, *args])
-    return {"exitCode": code, "startedAt": start, "endedAt": end}
+    output = directory / "output"
+    inode = output.stat().st_ino
+    stage = prepare_stage(meta.get("stageId"))
+    try:
+        # Only the supervisor can open the log directory. The script inherits two write descriptors.
+        with tempfile.TemporaryDirectory(dir=WORK) as scratch:
+            logs = [Path(scratch) / name for name in ("stdout", "stderr")]
+            with logs[0].open("xb") as stdout, logs[1].open("xb") as stderr:
+                limit = lease(connection, limit, b"G")
+                try:
+                    code, start, end, _ = process(connection, limit, directory, [entry, *args], stdout, stderr)
+                    # Deliver the result before doing any file copies, even when the volume is full.
+                    connection.settimeout(1)
+                    connection.sendall(b"!" + json.dumps(dict(exitCode=code, startedAt=start, endedAt=end)).encode())
+                    connection.shutdown(socket.SHUT_WR)
+                finally:
+                    if stage:
+                        with contextlib.suppress(OSError):
+                            collect(stage, output, inode, logs)
+    finally:
+        if stage:
+            (stage / "writing").unlink(missing_ok=True)
 
 
 def stop(*_):
@@ -141,6 +265,18 @@ def serve():
     os.chown(CONTROL, 0, 10001)
     CONTROL.chmod(0o710)
     WORK.chmod(0o711)
+    if STAGE.is_dir():
+        os.chown(STAGE, 0, 10001)
+        STAGE.chmod(0o770)
+        marker = STAGE / "volume"
+        if not marker.exists():
+            temp = STAGE / "volume.tmp"
+            temp.write_text(str(uuid.uuid4()))
+            os.chown(temp, 10001, 10001)
+            temp.replace(marker)
+        # A previous supervisor died before publishing its manifest.
+        for writing in STAGE.glob("*/writing"):
+            writing.unlink(missing_ok=True)
     SOCKET.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(SOCKET))
@@ -166,8 +302,9 @@ def serve():
                 except OSError:
                     raise SystemExit("runner cannot guarantee a clean workspace") from None
                 try:
-                    connection.settimeout(1)
-                    connection.sendall(b"!" + json.dumps(result).encode())
+                    if result is not None:
+                        connection.settimeout(1)
+                        connection.sendall(b"!" + json.dumps(result).encode())
                 except OSError:
                     continue
 

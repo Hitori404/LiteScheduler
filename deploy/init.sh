@@ -109,10 +109,15 @@ GRANT SELECT, INSERT(request_id,file_name,entry_point,size_bytes,sha256,bucket,o
       UPDATE(status,failure_reason,verification_version) ON $database.program_resource TO 'scheduler'@'%';
 GRANT SELECT(resource_id,request_id,file_name,entry_point,size_bytes,status,failure_reason,created_at)
       ON $database.program_resource TO 'console_reader'@'%';
+GRANT SELECT,INSERT,UPDATE(collecting,reason) ON $database.attempt_output TO 'scheduler'@'%';
+GRANT SELECT,INSERT,UPDATE(status,local_clean,object_clean) ON $database.attempt_file TO 'scheduler'@'%';
+GRANT SELECT(execution_id,attempt_no,collecting,reason) ON $database.attempt_output TO 'console_reader'@'%';
+GRANT SELECT(execution_id,attempt_no,file_id,kind,file_name,size_bytes,preview,truncated,status,expires_at)
+      ON $database.attempt_file TO 'console_reader'@'%';
 SQL
   # 按通过结构校验的表逐一授权，避开 MySQL 库级授权中的下划线通配符。
   for table in $("${client[@]}" "$reference" -e 'SHOW TABLES'); do
-    [[ "$table" == program_resource ]] && continue
+    [[ "$table" == program_resource || "$table" == attempt_output || "$table" == attempt_file ]] && continue
     "${client[@]}" "$database" -e "GRANT SELECT ON $database.$table TO 'console_reader'@'%'"
   done
   MYSQL_PWD=$reader mysql -hmysql -uconsole_reader "$database" -e 'SELECT COUNT(*) FROM benchmark_batch'

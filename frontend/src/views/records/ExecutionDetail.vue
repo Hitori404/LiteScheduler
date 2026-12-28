@@ -6,12 +6,14 @@ import { get, ApiError } from '@/api/http'
 import { useQuery } from '@/composables/useQuery'
 import { formatTime } from '@/utils/time'
 import { messagesFor, type Execution, type Attempt, type Page, type Message } from './records'
+import AttemptFiles from './AttemptFiles.vue'
+import type { AttemptOutput } from './records'
 import RecordStatus from './RecordStatus.vue'
 
 const props = defineProps<{ id: string; offline: boolean }>()
 defineEmits<{ close: [] }>()
 const route = useRoute()
-type Snapshot = Execution & { attempts: Attempt[] }
+type Snapshot = Execution & { attempts: Attempt[]; outputs?: AttemptOutput[] }
 
 async function read(signal: AbortSignal) {
   const path = '/executions/' + props.id
@@ -30,7 +32,8 @@ async function read(signal: AbortSignal) {
 const interval = ref(3000)
 const { data, loading, updatedAt, error, refresh } = useQuery(read, () => interval.value)
 watch(data, row => {
-  if (row && ['SUCCESS', 'CANCELLED', 'FAILED'].includes(row.status)) interval.value = 0
+  const transferring = row?.outputs?.some(out => out.collecting || out.files.some(file => file.status === 'PENDING'))
+  interval.value = row && ['SUCCESS', 'CANCELLED', 'FAILED'].includes(row.status) && !transferring ? 0 : 3000
 })
 const attempts = computed(() => [...(data.value?.attempts || [])].sort((a, b) => a.attemptNo - b.attemptNo))
 const unclaimed = computed(() => data.value && !attempts.value.some(a => a.attemptNo === data.value?.currentAttempt)
@@ -100,6 +103,8 @@ function preciseTime(value?: string | null) {
             <template v-if="item.messageId"><dt>消息编号</dt><dd>{{ item.messageId }}</dd></template>
           </dl>
           <p v-if="item.errorMessage" role="alert">{{ item.errorMessage }}</p>
+          <AttemptFiles v-for="output in data.outputs?.filter(o => o.attemptNo === item.attemptNo)"
+            :key="output.attemptNo" :execution="id" :output="output" :offline="offline || !!error" />
         </article>
         <article v-if="unclaimed">
           <b>第 {{ unclaimed }} 次</b>

@@ -31,6 +31,25 @@ export interface Message {
   sentAt?: string | null
 }
 
+export interface AttemptFile {
+  fileId: string
+  kind: 'STDOUT' | 'STDERR' | 'ARTIFACT'
+  fileName: string
+  sizeBytes: number
+  status: 'PENDING' | 'READY' | 'EXPIRED' | 'LOST' | 'DAMAGED'
+  expiresAt: string
+  preview: string | null
+  truncated: boolean
+  incomplete: boolean
+}
+
+export interface AttemptOutput {
+  attemptNo: number
+  collecting: boolean
+  reason: string | null
+  files: AttemptFile[]
+}
+
 export interface Attempt {
   attemptNo: number
   claimedAt: string

@@ -6,6 +6,9 @@ x-console: &console
     LITESCHEDULER_PROGRAMS_ENDPOINT: http://seaweedfs:8333
     LITESCHEDULER_PROGRAMS_BUCKET: lite-programs
     LITESCHEDULER_PROGRAMS_RUNNER: /run/lite/runner.sock
+    LITESCHEDULER_FILES_STAGE: /stage
+    LITESCHEDULER_FILES_LOGDAYS: "${LITE_LOG_DAYS:-7}"
+    LITESCHEDULER_FILES_ARTIFACTDAYS: "${LITE_ARTIFACT_DAYS:-30}"
     LITESCHEDULER_PROGRAMS_MAXBYTES: "${LITE_PROGRAM_MAX_BYTES:-104857600}"
   networks: [default, storage]
 
@@ -13,6 +16,9 @@ x-runner: &runner
   image: ${COMPOSE_PROJECT_NAME}:runner
   pull_policy: never
   read_only: true
+  environment:
+    LITE_ARTIFACT_BYTES: "${LITE_ARTIFACT_BYTES:-104857600}"
+    LITE_ARTIFACT_FILES: "${LITE_ARTIFACT_FILES:-1000}"
   ipc: none
   tmpfs: ["/work:rw,nosuid,nodev,noexec,size=256m"]
   networks: [egress]
@@ -35,22 +41,22 @@ services:
   runner-a:
     <<: *runner
     build: ./deploy/runner
-    volumes: ["runner-a:/run/lite"]
+    volumes: ["runner-a:/run/lite", "stage-a:/stage"]
   runner-b:
     <<: *runner
-    volumes: ["runner-b:/run/lite"]
+    volumes: ["runner-b:/run/lite", "stage-b:/stage"]
   runner-c:
     <<: *runner
     profiles: [extra]
-    volumes: ["runner-c:/run/lite"]
+    volumes: ["runner-c:/run/lite", "stage-c:/stage"]
   runner-d:
     <<: *runner
     profiles: [extra]
-    volumes: ["runner-d:/run/lite"]
+    volumes: ["runner-d:/run/lite", "stage-d:/stage"]
   runner-e:
     <<: *runner
     profiles: [extra]
-    volumes: ["runner-e:/run/lite"]
+    volumes: ["runner-e:/run/lite", "stage-e:/stage"]
   credentials:
     environment:
       LITE_CONSOLE: "true"
@@ -112,27 +118,27 @@ services:
   app-a:
     <<: *console
     depends_on: [runner-a]
-    volumes: ["program-client:/run/program-client:ro", "runner-a:/run/lite:ro"]
+    volumes: ["program-client:/run/program-client:ro", "runner-a:/run/lite:ro", "stage-a:/stage"]
     ports: !override ["127.0.0.1:8081:8080"]
   app-b:
     <<: *console
     depends_on: [runner-b]
-    volumes: ["program-client:/run/program-client:ro", "runner-b:/run/lite:ro"]
+    volumes: ["program-client:/run/program-client:ro", "runner-b:/run/lite:ro", "stage-b:/stage"]
     ports: !override ["127.0.0.1:8082:8080"]
   app-c:
     <<: *extra
     depends_on: [runner-c]
-    volumes: ["program-client:/run/program-client:ro", "runner-c:/run/lite:ro"]
+    volumes: ["program-client:/run/program-client:ro", "runner-c:/run/lite:ro", "stage-c:/stage"]
     ports: !override ["127.0.0.1:8083:8080"]
   app-d:
     <<: *extra
     depends_on: [runner-d]
-    volumes: ["program-client:/run/program-client:ro", "runner-d:/run/lite:ro"]
+    volumes: ["program-client:/run/program-client:ro", "runner-d:/run/lite:ro", "stage-d:/stage"]
     ports: !override ["127.0.0.1:8084:8080"]
   app-e:
     <<: *extra
     depends_on: [runner-e]
-    volumes: ["program-client:/run/program-client:ro", "runner-e:/run/lite:ro"]
+    volumes: ["program-client:/run/program-client:ro", "runner-e:/run/lite:ro", "stage-e:/stage"]
     ports: !override ["127.0.0.1:8085:8080"]
 
 volumes:
@@ -145,6 +151,11 @@ volumes:
   program-client:
   program-store:
   program-data:
+  stage-a:
+  stage-b:
+  stage-c:
+  stage-d:
+  stage-e:
 
 networks:
   egress:

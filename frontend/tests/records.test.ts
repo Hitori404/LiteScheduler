@@ -1,8 +1,9 @@
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import axios, { AxiosError } from 'axios'
 import ElementPlus from 'element-plus'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import AttemptFiles from '@/views/records/AttemptFiles.vue'
 import Executions from '@/views/records/Executions.vue'
 import Messages from '@/views/records/Messages.vue'
 import Failures from '@/views/records/Failures.vue'
@@ -57,6 +58,43 @@ it('只读详情区分手动受理、尝试领取和进程起止，显示真实�
   for (const field of ['手动受理时间', '2026-12-21 00:01:00', '9007199254740997', '上 月', '99 秒', '最多 2 次',
     'node-b', 'runner-3', '00:01:02.124004', '00:01:03.008004', '884 毫秒', '3111 毫秒', '退出码0']) {
     expect(detail).toContain(field)
+  }
+})
+
+it('历史结果分列纯文本预览和文件，离线、待传与过期时不提供下载', async () => {
+  const output = { attemptNo:1, collecting:false, files:[
+    { kind:'STDOUT', fileName:'stdout.log', fileId:'abc', preview:'<i>中文</i>', truncated:true, status:'EXPIRED' },
+    { kind:'STDERR', fileName:'stderr.log', fileId:'def', preview:'错误详情', status:'PENDING' },
+    { kind:'ARTIFACT', fileName:'report.csv', fileId:'ghi', incomplete:true, status:'READY' },
+  ] }
+  await visit('/executions?executionId=' + execution.executionId, ({pathname}) =>
+    pathname.endsWith('/' + execution.executionId) ? { ...execution, resourceId:'7', outputs:[output],
+      attempts:[{attemptNo:1,result:'FAILED',claimedAt:execution.scheduledTime}] } : page([execution]), false)
+  const detail = document.querySelector('.detail')!
+  for (const label of ['标准输出', '标准错误', '<i>中文</i>', '错误详情', '截断', '已过期', '待上传', '不完整', 'report.csv']) {
+    expect(detail.textContent).toContain(label)
+  }
+  expect(detail.querySelector('pre i')).toBeNull()
+  expect(detail.querySelector('a[download]')).toBeNull()
+})
+
+it('只有当前尝试未到期的文件可下载，保留长编号并在截止时隐藏下载链接', async () => {
+  vi.useFakeTimers()
+  try {
+    const file = { kind:'ARTIFACT' as const, fileName:'report.csv', fileId:'f', sizeBytes:17,
+      incomplete:false, preview:null, truncated:false, expiresAt:new Date(Date.now()+5000).toISOString() }
+    const output = { attemptNo:2, collecting:false, reason:null, files:[{ ...file, status:'PENDING' as const }] }
+    const view = mount(AttemptFiles, { props:{ execution:execution.executionId, offline:false, output } })
+    expect(view.find('a').exists()).toBe(false)
+    await view.setProps({output:{...output, files:[{...file, status:'READY'}]}})
+    expect(view.get('a').attributes('href')).toBe('/api/executions/9007199254740993/attempts/2/files/f')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(view.find('a').exists()).toBe(false)
+    expect(view.text()).toContain('已过期')
+    await view.setProps({output:{...output, files:[]}})
+    expect(view.text()).toContain('无运行产物')
+  } finally {
+    vi.useRealTimers()
   }
 })
 

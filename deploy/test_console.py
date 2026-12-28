@@ -48,10 +48,10 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(app["environment"]["LITESCHEDULER_CONSOLE_ENABLED"], "true")
             shared = f"runner-{letter}"
             self.assertEqual({v["source"] for v in app["volumes"]},
-                             {"db-client", "mq-client", "program-client", shared})
+                             {"db-client", "mq-client", "program-client", shared, f"stage-{letter}"})
             self.assertTrue(next(v["read_only"] for v in app["volumes"] if v["source"] == shared))
             runner = services[shared]
-            self.assertEqual({v["source"] for v in runner["volumes"]}, {shared})
+            self.assertEqual({v["source"] for v in runner["volumes"]}, {shared, f"stage-{letter}"})
             self.assertEqual(set(runner["networks"]), {"egress"})
             self.assertNotIn("ports", runner)
             self.assertTrue(runner["read_only"])
@@ -161,6 +161,10 @@ class ConsoleTests(unittest.TestCase):
             query(*admin, b"UPDATE job_execution SET status='SUCCESS';", denied=True)
             query(*admin, b"SELECT object_key FROM program_resource;", denied=True)
             query(*admin, b"SELECT sha256 FROM program_resource;", denied=True)
+            query(*admin, b"SELECT preview, expires_at FROM attempt_file;")
+            query(*admin, b"SELECT object_key FROM attempt_file;", denied=True)
+            query(*admin, b"SELECT volume_id FROM attempt_output;", denied=True)
+            query(*core, b"UPDATE attempt_output SET volume_lost=TRUE;", denied=True)
             query(*admin, b"UPDATE program_resource SET status='FAILED';", denied=True)
             query(*core, b"UPDATE program_resource SET object_key='changed';", denied=True)
             query(*core, b"UPDATE program_resource SET request_id=UUID();", denied=True)

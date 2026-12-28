@@ -64,6 +64,28 @@ class GatewayTests {
     }
 
     @Test
+    void onlyTheGatewaySuppliesCredentialsAndFilePathsAreFixed() throws Exception {
+        String path = "/executions/9007199254740993/attempts/2/files/113a6478-ff6c-47cc-aa7f-e15fc7b7a781";
+        byte[] bytes = {0, -1, 42};
+        scheduler.createContext(path, exchange -> {
+            try (exchange) {
+                if (!"test-token".equals(exchange.getRequestHeaders().getFirst("X-Admin-Token"))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                exchange.getResponseHeaders().add("Content-Disposition", "attachment; filename=report.csv");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        http.perform(get("/api" + path).header("X-Admin-Token", "untrusted"))
+                .andExpect(status().isOk()).andExpect(content().bytes(bytes))
+                .andExpect(header().string("Content-Disposition", "attachment; filename=report.csv"))
+                .andExpect(header().doesNotExist("X-Admin-Token"));
+        http.perform(get("/api" + path + "?key=other")).andExpect(status().isBadRequest());
+    }
+
+    @Test
     void writesAreNeverReplayedAfterConnectionLoss() throws Exception {
         AtomicInteger created = new AtomicInteger();
         scheduler.createContext("/jobs", exchange -> {

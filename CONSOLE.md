@@ -25,7 +25,7 @@
 - `db-init` 发现结构差异时，先复制空表结构试跑 [upgrade-execution.sql](deploy/upgrade-execution.sql) 和适用的控制台脚本。列、索引和执行约束与新库一致才升级原库，完成后再次核对并按 [init.sh](deploy/init.sh) 授权。旧记录保留模拟执行和 3 次上限。每张表的 DDL 单独提交，中断后可重跑。若遇到 `schema mismatch`，先核对备份和实际结构，勿删卷重建。
 - 核对历史计划、尝试、压测报告和原资源后，先用无副作用脚本试跑。需要回退时停止全部实例，先保存升级后新增数据，由维护者从同一时间点的备份恢复全套数据和对应旧镜像。旧版不能安全解释手动触发及程序快照，禁止混跑或直接用旧版消费升级后积压的消息。
 - MySQL 保存服务端分配的编号、入口、对象位置、字节数、SHA-256 和准备结果。Admin 只读查询列，无法读取对象键和校验值。core 核验管理凭据，能插入登记和更新准备结果及校验版本。普通调度与压测配置不启用资源接口。
-- 控制台通过内网访问单节点 SeaweedFS。程序与依赖、日志、产物分别使用 `lite-programs`、`lite-logs`、`lite-artifacts`。目前 core 只取得程序桶读写凭据。备份时连同数据库保留 `program-data`、`program-store`、`program-client` 卷。不要公开 S3 或 Filer 端口。
+- 控制台通过内网访问单节点 SeaweedFS。程序与依赖、日志、产物分别使用 `lite-programs`、`lite-logs`、`lite-artifacts`。core 只获这三个桶的读写权限。备份时连同数据库保留 `program-data`、`program-store`、`program-client` 和使用中的 `stage-a` 至 `stage-e` 卷。不要公开 S3 或 Filer 端口。
 - 默认上限为 100 MiB（104857600 字节），按实际读取的字节数判断。在启动前可用 `$env:LITE_PROGRAM_MAX_BYTES = '52428800'` 将每次上传限制为 50 MiB。各节点使用同一设置。core 流式写入临时文件，上传结束后清理，请为并发上传预留临时磁盘空间。
 
 ### 本机 Admin API
@@ -55,7 +55,7 @@ Invoke-RestMethod "${api}?fileName=$name&page=1&size=20"
 - 上海时间的六段 Cron `0 0 8 * * *` 表示每天 08:00。暂停后已生成的执行继续处理，恢复从未来首个触发点开始。
 - 普通计划暂停期间也可「立即执行」。执行单独排队，不改变计划。相同计划和请求编号返回同一次执行。响应未知时在同一标签页选择「用原请求重试」。新编号会另起一次执行。
 - 参数逐项传入 `sys.argv[1:]`，支持空字符串和中文，保留空格与顺序。字符串数组的 JSON 编码上限为 64 KiB，不能含 NUL。参数能在详情中看到，勿填密钥。平台不展开变量，不传入平台环境、执行编号或时间。
-- 从领取起默认最多 300 秒，包含取件、校验、准备和脚本运行。每次尝试结束后清理进程树及私有目录。可用相对路径读写临时文件。原文件名超过 Linux 单个文件名的字节限制时，运行目录使用 `entry.py`，登记名和脚本内容保持不变。当前不提供日志查看和产物下载，也不安装依赖或接收 ZIP。
+- 从领取起默认最多 300 秒，包含取件、校验、准备和脚本运行。每次尝试结束后清理进程树及私有目录。可用相对路径读写临时文件。原文件名超过 Linux 单个文件名的字节限制时，运行目录使用 `entry.py`，登记名和脚本内容保持不变。程序可向 `output` 子目录写入报表。不安装依赖或接收 ZIP。
 - 默认尝试 1 次。可选择共 2 或 3 次，含首次。仅为能安全重复执行的脚本开启重试。退出码非零、超时、临时取件故障按快照重试。文件明确缺失、校验失败或入口无效时不会运行脚本。脚本已发信但结果未确认时，下一次尝试可能重复发信。
 - 在执行详情核对触发来源、脚本编号、参数、节点、执行器、起止时间和退出码。尝试总耗时从领取算到写回结果，运行耗时只计 Python 进程。退出码 0 表示成功。无法确认进程结果时保留空值，可核对领取时间、结束时间与错误。立即重试只提前下次允许重试的时间。只有排队和等待重试时可取消。
 
@@ -111,6 +111,50 @@ Invoke-RestMethod "$admin/jobs?resourceId=$($saved.resourceId)"
 ```powershell
 docker compose -p litescheduler-console -f compose.yaml -f compose.console.yaml up -d --wait program-s3
 ```
+
+## 按尝试查看日志与下载产物
+
+在「调度记录」打开执行详情，按尝试查看标准输出、标准错误与运行产物。两路日志分别预览末尾 64 KiB，UTF-8 字符跨越窗口起点时略去开头的残缺字符。页面按纯文本展示，完整日志下载保留原始字节。脚本参数、输出和文件名会进入历史记录，请勿写入密钥。
+
+每次尝试使用空的 `output`。仅收集进程退出后留在原目录及其子目录中的普通文件。源码、目录外的临时文件、链接和特殊文件不收集。失败尝试的报表标为「不完整」。以下变量在启动前设置，均为正整数，各节点使用相同设置。
+
+| 变量 | 默认值 | 作用 |
+| --- | ---: | --- |
+| `LITE_ARTIFACT_BYTES` | 104857600 | 本次尝试所有产物的总字节上限，不含两路日志 |
+| `LITE_ARTIFACT_FILES` | 1000 | 产物个数上限。总量或数量超限时不发布这一批产物，仍尝试保存日志 |
+| `LITE_LOG_DAYS` | 7 | 从尝试结束起保留完整日志的天数 |
+| `LITE_ARTIFACT_DAYS` | 30 | 从尝试结束起保留产物的天数 |
+
+工作区仍受 256 MiB 临时文件系统和容器内存限制，源码、临时文件、日志和产物共同占用。调高产物限额前先评估容量。下载时 core 在临时盘逐字节校验长度和 SHA-256，再通过 Admin 流式返回。为同时下载的原件预留空间。
+
+### Admin 文件接口
+
+`GET /api/scheduler/executions/{id}` 经管理凭据查询实例，`GET /api/executions/{id}` 由 Admin 只读查询数据库。按 `outputs[].attemptNo` 对应 `attempts[]`。旧记录可无清单。实例离线时仍能查看结果、清单和预览，下载需至少一个可用实例及可读的私有存储。
+
+仅用清单内的编号下载。以下示例在本机 PowerShell 读取指定尝试，按文件编号保存，避免同名报表互相覆盖。
+
+```powershell
+$id = Read-Host '执行编号'
+$attempt = [int](Read-Host '尝试编号')
+$api = "http://127.0.0.1:8090/api/executions/$id"
+$output = (Invoke-RestMethod $api).outputs | Where-Object attemptNo -eq $attempt
+foreach ($file in $output.files) {
+    if ($file.status -eq 'READY') {
+        $fileId = $file.fileId
+        Invoke-WebRequest "$api/attempts/$attempt/files/$fileId" -OutFile "$id-$attempt-$fileId.bin"
+    }
+}
+```
+
+core 拒绝无管理凭据的下载。接口不接受对象键等附加参数。归属不符返回 404，未就绪或校验失败返回 409，过期返回 410。存储暂时不可读时稍后再试。不要把浏览器、脚本接入存储网络或为其配置凭据。
+
+### 故障恢复与清理
+
+- 新库和升级均由 `db-init` 执行 [programs.sql](deploy/programs.sql)，新增 `attempt_output` 和 `attempt_file`。按上文统一停机、备份和升级。保留项目名和节点对应关系。每个 runner 与配对 core 独占一个 `stage-<字母>` 持久卷。脚本无权进入卷目录。
+- `collecting` 表示尚在等待收集完成。程序结束后若显示 `PENDING`，详情页会继续刷新。检查原卷挂载、剩余空间、`seaweedfs` 和 `program-s3`。原节点恢复并挂回原卷后，core 先核对登记及原对象，只对缺失对象尝试条件上传，读回校验匹配才改为 `READY`。补传不重新执行程序，不改变重试次数。
+- 暂存空间不足时先释放无关占用，保留已登记的原件。未能写入暂存卷的内容在工作目录清理后无法自动重建。校验失败显示 `DAMAGED`，请核对备份与登记，避免用同名文件覆盖。
+- 原卷暂时离线时保持待传，其他节点不读取它的文件。若确认整卷及其备份均已永久丢失，由维护者核对原卷标识、执行及尝试，备份数据库后仅对这些 `attempt_output` 行将 `volume_lost` 设为 1。调度账号无此更新权限。已登记的文件仍会逐一核对 OSS，可用的原件会恢复下载。仅在确认原卷无原件且对象不存在时标为 `LOST`。存储不可达时继续等待。
+- 到期即不可下载。后台清理对象和原卷副本，离线期间的清理在恢复后继续。重启、补传和后续尝试不延长既有期限。脚本、结果、两路预览、文件名、大小和 `EXPIRED` 标记仍保留。
 
 ## 演示路径
 
@@ -183,7 +227,17 @@ try {
 
 Playwright 核对服务端项目标记和 A、B 身份，使用 Admin 托管的页面登记脚本、按编号查找、重发请求并验证绕过 Admin 会被拒绝。Python 测试要求默认上传上限，检查无效文件、并发重发、同名独立登记、私有对象内容、匿名访问以及分块上传恰好 100 MiB 和多 1 字节的边界。测试资源保留在专用卷中，每次运行会增加约 100 MiB 数据。
 
-脚本冒烟用已登记的编号创建日报，暂停后手动执行，核对参数、退出码、两个实例和只读查询。原有模拟任务冒烟从 B 观察首次成功，最长等待 95 秒，再经浏览器核对尝试和消息。结束时按返回编号暂停该计划，保留记录。若测试异常中断，请检查 `AC05-` 和 `试跑-` 开头的计划。
+脚本冒烟用已登记的编号创建日报，暂停后手动执行，核对参数、退出码、两个实例和只读查询，验证两路预览、完整日志、报表下载和错误归属。原有模拟任务冒烟从 B 观察首次成功，最长等待 95 秒，再经浏览器核对尝试和消息。结束时按返回编号暂停该计划，保留记录。若测试异常中断，请检查 `AC05-` 和 `试跑-` 开头的计划。
+
+### 文件故障回归
+
+在仓库根目录用临时 Linux 容器运行收集测试。测试覆盖同名目录替换、预置文件与链接、两路日志、产物边界和模拟空间不足。
+
+```powershell
+docker run --rm --network none --read-only --tmpfs /tmp:rw,size=200m --mount "type=bind,src=$PWD/deploy,dst=/tests,readonly" -w /tests python:3.14-slim-bookworm python -B -m unittest test_output -v
+```
+
+`FileDeliveryTests` 需要显式启用 `-Dcluster.test.mysql=true` 并事先配置独立的空 MySQL 测试库，包含控制台表。用例通过本地 HTTP 服务模拟对象存储中断、上传响应丢失和内容损坏，检查晚到的失败尝试、卷标识变化和到期清理。勿对演示或生产数据运行条件测试。
 
 ### 验证脚本隔离
 
@@ -191,7 +245,7 @@ Playwright 核对服务端项目标记和 A、B 身份，使用 Admin 托管的�
 
 ```powershell
 $probe = docker run --rm -d --network litescheduler-it_egress --read-only `
-    --tmpfs /run/lite:rw,size=1m --tmpfs /work:rw,nosuid,nodev,noexec,size=256m `
+    --tmpfs /run/lite:rw,size=1m --tmpfs /stage:rw,size=2m --tmpfs /work:rw,nosuid,nodev,noexec,size=256m `
     --cap-drop ALL --cap-add NET_ADMIN --cap-add SETPCAP --cap-add KILL --cap-add SETUID `
     --cap-add SETGID --cap-add CHOWN --cap-add DAC_OVERRIDE --security-opt no-new-privileges `
     --ipc none --memory 512m --cpus 1 --pids-limit 64 litescheduler-it:runner
@@ -202,7 +256,7 @@ try {
     if ($LASTEXITCODE) { throw 'Runner socket not ready' }
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
     Get-Content deploy/test_runner.py -Encoding UTF8 -Raw | docker exec -i --user 10001:10001 `
-        -e LITE_RUNNER_IT=1 -e LITE_RUNNER_DNS_NAME=runner-a $probe python - -v
+        -e LITE_RUNNER_IT=1 -e LITE_RUNNER_SMALL_STAGE=1 -e LITE_RUNNER_DNS_NAME=runner-a $probe python - -v
     if ($LASTEXITCODE) { throw 'Runner tests failed' }
 } finally {
     $OutputEncoding = $oldEncoding
