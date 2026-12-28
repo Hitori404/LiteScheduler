@@ -14,7 +14,7 @@ const fields = computed(() => [
   ['executionId', '执行编号'],
   ...['executorId', 'batchId'].filter(k => first(route.query, k)).map(k => [k, k === 'executorId' ? '执行器编号' : '批次编号'])
 ])
-const range = messages ? '创建' : '原定触发'
+const range = messages ? '创建' : '触发'
 const stateLabel = messages ? '发布状态' : '执行状态'
 const filters = ref<Record<string, string>>({})
 const enabled = ref(false)

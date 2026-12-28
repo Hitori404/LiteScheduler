@@ -2,26 +2,16 @@
 import { onMounted, ref, shallowRef } from 'vue'
 import { Upload } from 'lucide-vue-next'
 import { ApiError, errorText, get, upload } from '@/api/http'
+import { usePendingRequest } from '@/composables/usePendingRequest'
 import { fileSize, type ProgramResource, type ResourcePage } from './resources'
 
 const emit = defineEmits<{ registered: [resource: ProgramResource] }>()
 const endpoint = '/api/resources'
-const pendingKey = 'litescheduler.pendingProgramRequest'
-const requestId = ref('')
+const { pending: requestId, remember } = usePendingRequest('litescheduler.pendingProgramRequest')
 const open = ref(false)
 const busy = ref(false)
 const script = shallowRef<File>()
 const message = ref('')
-
-function remember(id: string) {
-  requestId.value = id
-  try {
-    if (id) sessionStorage.setItem(pendingKey, id)
-    else sessionStorage.removeItem(pendingKey)
-  } catch {
-    // 禁用会话存储时，当前页面仍可使用原编号重发。
-  }
-}
 
 function select(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
@@ -68,11 +58,6 @@ async function lookup(reason = '') {
 }
 
 onMounted(() => {
-  try {
-    requestId.value = sessionStorage.getItem(pendingKey) || ''
-  } catch {
-    return
-  }
   if (requestId.value) void lookup()
 })
 

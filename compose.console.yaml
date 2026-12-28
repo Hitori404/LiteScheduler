@@ -1,17 +1,28 @@
 x-console: &console
   image: ${COMPOSE_PROJECT_NAME}:console
-  depends_on:
-    program-s3:
-      condition: service_started
   environment:
     LITESCHEDULER_CONSOLE_ENABLED: "true"
     SPRING_CONFIG_IMPORT: "configtree:/run/db-client/,configtree:/run/mq-client/,configtree:/run/program-client/"
     LITESCHEDULER_PROGRAMS_ENDPOINT: http://seaweedfs:8333
     LITESCHEDULER_PROGRAMS_BUCKET: lite-programs
+    LITESCHEDULER_PROGRAMS_RUNNER: /run/lite/runner.sock
     LITESCHEDULER_PROGRAMS_MAXBYTES: "${LITE_PROGRAM_MAX_BYTES:-104857600}"
-  volumes:
-    - program-client:/run/program-client:ro
   networks: [default, storage]
+
+x-runner: &runner
+  image: ${COMPOSE_PROJECT_NAME}:runner
+  pull_policy: never
+  read_only: true
+  ipc: none
+  tmpfs: ["/work:rw,nosuid,nodev,noexec,size=256m"]
+  networks: [egress]
+  cap_drop: [ALL]
+  # NET_ADMIN 仅供入口设置本容器的出站规则，启动监督进程前即移除。
+  cap_add: [NET_ADMIN, SETPCAP, SETUID, SETGID, CHOWN, DAC_OVERRIDE, KILL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 1
+  mem_limit: 512m
+  pids_limit: 64
 
 x-extra: &extra
   <<: *console
@@ -21,6 +32,25 @@ x-extra: &extra
   profiles: [extra]
 
 services:
+  runner-a:
+    <<: *runner
+    build: ./deploy/runner
+    volumes: ["runner-a:/run/lite"]
+  runner-b:
+    <<: *runner
+    volumes: ["runner-b:/run/lite"]
+  runner-c:
+    <<: *runner
+    profiles: [extra]
+    volumes: ["runner-c:/run/lite"]
+  runner-d:
+    <<: *runner
+    profiles: [extra]
+    volumes: ["runner-d:/run/lite"]
+  runner-e:
+    <<: *runner
+    profiles: [extra]
+    volumes: ["runner-e:/run/lite"]
   credentials:
     environment:
       LITE_CONSOLE: "true"
@@ -81,26 +111,42 @@ services:
     ports: ["127.0.0.1:13306:3306"]
   app-a:
     <<: *console
+    depends_on: [runner-a]
+    volumes: ["program-client:/run/program-client:ro", "runner-a:/run/lite:ro"]
     ports: !override ["127.0.0.1:8081:8080"]
   app-b:
     <<: *console
+    depends_on: [runner-b]
+    volumes: ["program-client:/run/program-client:ro", "runner-b:/run/lite:ro"]
     ports: !override ["127.0.0.1:8082:8080"]
   app-c:
     <<: *extra
+    depends_on: [runner-c]
+    volumes: ["program-client:/run/program-client:ro", "runner-c:/run/lite:ro"]
     ports: !override ["127.0.0.1:8083:8080"]
   app-d:
     <<: *extra
+    depends_on: [runner-d]
+    volumes: ["program-client:/run/program-client:ro", "runner-d:/run/lite:ro"]
     ports: !override ["127.0.0.1:8084:8080"]
   app-e:
     <<: *extra
+    depends_on: [runner-e]
+    volumes: ["program-client:/run/program-client:ro", "runner-e:/run/lite:ro"]
     ports: !override ["127.0.0.1:8085:8080"]
 
 volumes:
+  runner-a:
+  runner-b:
+  runner-c:
+  runner-d:
+  runner-e:
   admin-client:
   program-client:
   program-store:
   program-data:
 
 networks:
+  egress:
   storage:
     internal: true

@@ -81,7 +81,7 @@ function turn(delta: number) {
       <div v-if="loading && !data" class="empty muted">正在加载资源…</div>
       <template v-if="data">
         <table v-if="data.items.length">
-          <thead><tr><th>文件名 / 资源编号</th><th>程序入口</th><th>文件大小</th><th>准备结果</th><th>提交时间（上海）</th></tr></thead>
+          <thead><tr><th>文件名 / 资源编号</th><th>程序入口</th><th>文件大小</th><th>准备结果</th><th>提交时间（上海）</th><th>关联</th></tr></thead>
           <tbody>
             <tr v-for="item in data.items" :key="item.resourceId">
               <td><strong>{{ item.fileName }}</strong><small>#{{ item.resourceId }}</small></td>
@@ -92,6 +92,7 @@ function turn(delta: number) {
                 <small v-if="item.failureReason">{{ item.failureReason }}</small>
               </td>
               <td data-label="提交时间（上海）">{{ formatTime(item.createdAt) }}</td>
+              <td data-label="关联"><router-link :to="{path:'/jobs',query:{resourceId:item.resourceId}}">查看引用计划</router-link></td>
             </tr>
           </tbody>
         </table>

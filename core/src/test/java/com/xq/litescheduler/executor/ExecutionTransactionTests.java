@@ -1,6 +1,12 @@
 package com.xq.litescheduler.executor;
 
 import com.rabbitmq.client.Channel;
+import com.xq.litescheduler.api.ExecutionApi;
+import com.xq.litescheduler.controller.RecoveryCandidate;
+import com.xq.litescheduler.controller.RecoveryTransaction;
+import com.xq.litescheduler.leader.ClusterLeases;
+import com.xq.litescheduler.leader.ShardLease;
+import com.xq.litescheduler.messaging.AttemptOutbox;
 import com.xq.litescheduler.messaging.ClaimedMessage;
 import com.xq.litescheduler.messaging.RabbitMessageSender;
 import org.junit.jupiter.api.AfterEach;
@@ -10,6 +16,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
 import org.springframework.amqp.core.AmqpAdmin;
@@ -25,7 +32,9 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
 import javax.sql.DataSource;
@@ -59,13 +68,14 @@ import static org.mockito.Mockito.when;
 @SpringBootTest(classes = ExecutionTransactionTests.ExecutorConfiguration.class,
         properties = {"litescheduler.executor.retry-base-seconds=10", "litescheduler.executor.lease-seconds=6",
                 "litescheduler.dispatch.queue=executor-test-${random.uuid}",
-                "spring.rabbitmq.listener.simple.auto-startup=false"})
+                "spring.rabbitmq.listener.simple.auto-startup=false", "console.token=executor-test"})
 @EnabledIfSystemProperty(named = "executor.test.mysql", matches = "true")
 class ExecutionTransactionTests {
 
     /** 装配执行器和队列，监听容器由 RabbitMQ 用例手动启停。 */
     @EnableAutoConfiguration
-    @Import({ExecutionTransaction.class, RabbitExecutionConsumer.class, RabbitMessageSender.class})
+    @Import({ExecutionTransaction.class, RabbitExecutionConsumer.class, RabbitMessageSender.class,
+            ExecutionApi.class, RecoveryTransaction.class, AttemptOutbox.class})
     static class ExecutorConfiguration {
     }
 
@@ -73,6 +83,8 @@ class ExecutionTransactionTests {
     private JdbcClient jdbcClient;
     @Autowired
     private ExecutionTransaction transaction;
+    @MockitoBean
+    private ClusterLeases leases;
     @MockitoSpyBean
     private DataSource dataSource;
     private final ExecutionMessage message = new ExecutionMessage(701, 42, 1);
@@ -103,6 +115,61 @@ class ExecutionTransactionTests {
             jdbcClient.sql("DELETE FROM job_outbox WHERE execution_id = 42").update();
             jdbcClient.sql("DELETE FROM job_execution WHERE execution_id = 42").update();
         }
+    }
+
+    @Test
+    void unpreparedNodeDefersTheSameMessageAndLegacyClaimCannotSimulateAProgram() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=7, program_arguments=JSON_ARRAY('日报'),
+                    timeout_seconds=2, max_attempts=1 WHERE execution_id=42
+                """).update();
+        assertThat(transaction.Claim(message, UUID.randomUUID())).isEmpty();
+        assertThat(ReadExecutionStatus()).isEqualTo("WAITING");
+        assertThat(transaction.AttemptExists(message)).isFalse();
+        assertThat(jdbcClient.sql("""
+                SELECT COUNT(*) FROM job_outbox WHERE message_id=701 AND status='PENDING'
+                AND attempt_no=1 AND next_send_at IS NOT NULL
+                """).query(Long.class).single()).isOne();
+        // 旧消费者仍可能持有旧连接。复现旧版的领取语句，避免一次程序执行被误报成模拟成功。
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> jdbcClient.sql("""
+                UPDATE job_execution SET status='RUNNING'
+                WHERE execution_id=42 AND status='WAITING' AND current_attempt=1
+                """).update()).hasMessageContaining("chk_program_claim");
+        assertThat(ReadExecutionStatus()).isEqualTo("WAITING");
+    }
+
+    @Test
+    void snapshotControlsBothLeaseDeadlineAndMaximumAttempts() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=7, program_arguments=JSON_ARRAY('月 报'),
+                       timeout_seconds=3, max_attempts=1 WHERE execution_id=42
+                """).update();
+        var original = transaction.Claim(message, UUID.randomUUID(), () -> true).orElseThrow();
+        assertThat(original.resourceId()).isEqualTo(7);
+        assertThat(original.programArguments()).contains("月 报");
+        assertThat(transaction.Renew(message)).isTrue();
+        assertThat(transaction.RemainingLeaseMicros(message)).isBetween(1L, 3_000_000L);
+        assertThat(transaction.Finish(message, new IllegalStateException("临时取件失败"))).isTrue();
+        assertThat(ReadExecutionStatus()).isEqualTo("FAILED");
+    }
+
+    @Test
+    void storeActualExitCodeOnlyUnderTheCurrentLease() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=8, program_arguments=JSON_ARRAY(),
+                       timeout_seconds=30, max_attempts=2 WHERE execution_id=42
+                """).update();
+        transaction.Claim(message, UUID.randomUUID(), () -> true).orElseThrow();
+        assertThat(transaction.Finish(message, null)).isFalse();
+        assertThat(ReadExecutionStatus()).isEqualTo("RUNNING");
+        var report = new ProgramResult(19, 1_799_999_999_000_000L, 1_799_999_999_125_000L);
+        assertThat(transaction.finishProgram(message, report)).isTrue();
+        assertThat(transaction.finishProgram(message, new ProgramResult(0, 1, 2))).isFalse();
+        assertThat(ReadExecutionStatus()).isEqualTo("RETRY_WAIT");
+        assertThat(jdbcClient.sql("""
+                SELECT exit_code=19 AND TIMESTAMPDIFF(MICROSECOND,started_at,ended_at)=125000
+                       AND result='FAILED' AND error_message LIKE '%19%' FROM job_attempt WHERE execution_id=42
+                """).query(Boolean.class).single()).isTrue();
     }
 
     /** 错误编号必须明确拒绝，不能误认成重复消息。无入参，无返回值。 */
@@ -339,9 +406,16 @@ class ExecutionTransactionTests {
         }
     }
 
-    /** 两个事务同时领取同一条消息，只有一方可以执行业务。无入参，无返回值。 */
-    @Test
-    void ConcurrentClaimsHaveOneWinner() throws Exception {
+    /** 无论模拟还是程序执行，两个事务同时领取同一条消息时只有一方可以执行业务。 */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ConcurrentClaimsHaveOneWinner(boolean program) throws Exception {
+        if (program) {
+            jdbcClient.sql("""
+                    UPDATE job_execution SET resource_id=8, program_arguments=JSON_ARRAY(),
+                        timeout_seconds=30, max_attempts=1 WHERE execution_id=42
+                    """).update();
+        }
         CountDownLatch ready = new CountDownLatch(2);
         Callable<Optional<JobExecution>> claimant = new Callable<>() {
             /** 等待另一个领取方就绪后竞争，返回领取结果。无入参。 */
@@ -349,7 +423,7 @@ class ExecutionTransactionTests {
             public Optional<JobExecution> call() throws InterruptedException {
                 ready.countDown();
                 assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-                return transaction.Claim(message, UUID.randomUUID());
+                return transaction.Claim(message, UUID.randomUUID(), () -> program);
             }
         };
         try (var workers = Executors.newFixedThreadPool(2)) {
@@ -358,6 +432,57 @@ class ExecutionTransactionTests {
             assertThat(first.get().isPresent()).isNotEqualTo(second.get().isPresent());
         }
         assertThat(jdbcClient.sql("SELECT COUNT(*) FROM job_attempt").query(Long.class).single()).isOne();
+    }
+
+    /** 仅替代分片授权，取消、领取、恢复和待发消息都使用独立的真实 MySQL 事务。 */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancelProgramWhileClaimingOrRecovering(boolean retry, @Autowired ExecutionApi api,
+                                                @Autowired RecoveryTransaction recovery) throws Exception {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=8, program_arguments=JSON_ARRAY(), shard_id=3,
+                    timeout_seconds=30, max_attempts=2 WHERE execution_id=42
+                """).update();
+        var shard = new ShardLease(3, 11, "test");
+        when(leases.LockValid(shard)).thenReturn(true);
+        if (retry) {
+            transaction.Claim(message, UUID.randomUUID(), () -> true).orElseThrow();
+            transaction.finishProgram(message, new ProgramResult(19, 1, 2));
+            api.RetryNow(42, "executor-test", new ObjectMapper().readTree("{\"expectedAttempt\":1}"));
+        }
+        var candidate = new RecoveryCandidate(42, 1, api.Get(42).execution().nextRetryTime());
+        var ready = new CountDownLatch(2);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var competing = workers.submit(() -> {
+                ready.countDown();
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+                return retry ? recovery.Retry(shard, candidate)
+                        : transaction.Claim(message, UUID.randomUUID(), () -> true).isPresent();
+            });
+            ready.countDown();
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            try {
+                assertThat(api.Cancel(42, "executor-test").status()).isEqualTo("CANCELLED");
+            } catch (ResponseStatusException conflict) {
+                assertThat(conflict.getStatusCode().value()).isEqualTo(409);
+                assertThat(retry).isFalse();
+                assertThat(competing.get()).isTrue();
+                assertThat(ReadExecutionStatus()).isEqualTo("RUNNING");
+                return;
+            }
+            boolean advanced = competing.get();
+            if (!retry) assertThat(advanced).isFalse();
+            assertThat(recovery.Retry(shard, candidate)).isFalse();
+            var messages = jdbcClient.sql("""
+                    SELECT message_id, execution_id, attempt_no FROM job_outbox WHERE execution_id=42
+                    """).query(ExecutionMessage.class).list();
+            assertThat(messages).hasSize(advanced ? 2 : 1);
+            for (var delivery : messages) {
+                assertThat(transaction.Claim(delivery, UUID.randomUUID(), () -> true)).isEmpty();
+            }
+            assertThat(ReadExecutionStatus()).isEqualTo("CANCELLED");
+            assertThat(api.Get(42).attempts()).hasSize(retry ? 1 : 0);
+        }
     }
 
     /** 尝试插入冲突时，领取事务必须撤销 RUNNING。无入参，无返回值。 */

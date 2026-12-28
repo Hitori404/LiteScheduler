@@ -22,9 +22,7 @@ public record ScriptUpload(String requestId, String fileName, Path path, long si
         if (id == null || id.length() != 36 || !validId(id)) {
             throw new ResponseStatusException(BAD_REQUEST, "请求编号必须为 UUID");
         }
-        if (name == null || !name.endsWith(".py") || name.substring(0, name.length() - 3).isBlank()
-                || name.codePointCount(0, name.length()) > 255 || name.contains("/") || name.contains("\\")
-                || name.codePoints().anyMatch(Character::isISOControl)) {
+        if (!validName(name)) {
             throw new ResponseStatusException(BAD_REQUEST, "请提交单个 .py 脚本，文件名不能包含路径或控制字符");
         }
         var digest = digest();
@@ -50,6 +48,12 @@ public record ScriptUpload(String requestId, String fileName, Path path, long si
             Files.deleteIfExists(path);
             throw failure;
         }
+    }
+
+    static boolean validName(String name) {
+        return name != null && name.endsWith(".py") && !name.substring(0, name.length() - 3).isBlank()
+                && name.codePointCount(0, name.length()) <= 255 && !name.contains("/") && !name.contains("\\")
+                && name.codePoints().noneMatch(Character::isISOControl);
     }
 
     private static boolean validId(String id) {

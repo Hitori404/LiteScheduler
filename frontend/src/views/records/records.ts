@@ -1,11 +1,14 @@
 import type { LocationQuery } from 'vue-router'
+import type { Settings } from '../jobs/jobs'
 
-export interface Execution {
+export interface Execution extends Settings {
   executionId: string
   jobId: string
   jobName: string
   status: string
-  scheduledTime: string
+  scheduledTime: string | null
+  triggeredAt?: string
+  triggerType?: 'MANUAL' | 'SCHEDULED'
   currentAttempt: number
   nextRetryTime?: string | null
   lastError?: string | null
@@ -35,6 +38,12 @@ export interface Attempt {
   result?: string | null
   errorMessage?: string | null
   executorId?: string
+  nodeId?: string | null
+  exitCode?: number | null
+  startedAt?: string | null
+  endedAt?: string | null
+  attemptDurationMillis?: number | null
+  durationMillis?: number | null
   messageId?: string
 }
 

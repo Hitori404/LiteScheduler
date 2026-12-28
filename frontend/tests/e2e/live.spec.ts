@@ -59,6 +59,71 @@ test('资源中心通过本机 Admin 登记单脚本，原编号重发可找回�
   }
 })
 
+test('从可用脚本创建日报，暂停后按原参数试跑，两个实例和只读查询看到相同结果', async ({ page, request }) => {
+  test.setTimeout(90_000)
+  const name = '试跑-' + randomUUID()
+  const file = name + '.py'
+  const script = [
+    'import sys, pathlib',
+    'assert sys.version_info[:2] == (3, 14)',
+    'assert sys.argv[1:] == ["华 东", "", "--原样"]',
+    'pathlib.Path("temporary.txt").write_text("ok")',
+  ].join('\n')
+  const upload = await request.post(admin + '/api/resources', {
+    params: { requestId:randomUUID(), fileName:file },
+    data:Buffer.from(script), headers:{ 'Content-Type':'application/octet-stream' }
+  })
+  await expect(upload).toBeOK()
+  const { resourceId } = await upload.json()
+  await page.goto('/#/jobs')
+  await page.getByRole('button', { name: '新建任务' }).click()
+  await page.getByLabel('新任务名称').fill(name)
+  await page.getByLabel('Cron 表达式', { exact: true }).fill('0 0 8 * * *')
+  await page.getByRole('button', { name: 'Python 脚本', exact: true }).click()
+  await page.getByLabel('查找可用脚本').fill(resourceId)
+  await page.getByRole('button', { name: '查找', exact: true }).click()
+  await page.getByRole('button', { name:file + ' #' + resourceId }).click()
+  for (let i = 0; i < 3; i++) await page.getByRole('button', { name: '添加参数' }).click()
+  await page.getByLabel('参数 1').fill('华 东')
+  await page.getByLabel('参数 3').fill('--原样')
+  const saved = page.waitForResponse(r => r.url() === admin + '/api/scheduler/jobs' && r.request().method() === 'POST')
+  await page.getByRole('button', { name:'保存', exact:true }).click()
+  const plan = decode(await (await saved).text()) as { jobId:string, version:number }
+  expect(plan).toMatchObject({ resourceId, executionMode:'PYTHON', arguments:['华 东', '', '--原样'], maxAttempts:1 })
+  const path = '/jobs/' + plan.jobId
+  const paused = await request.post(admin + '/api/scheduler' + path + '/pause', { data:{version:plan.version} })
+  await expect(paused).toBeOK()
+  expect(await read(request, b + path + '/executions')).toEqual([])
+  await page.goto('/#/resources?resourceId=' + resourceId)
+  await page.getByRole('link', { name:'查看引用计划' }).click()
+  const row = page.getByRole('row').filter({hasText:name})
+  await expect(row).toContainText('已暂停')
+  await row.getByRole('button', { name:'立即执行' }).click()
+  const accepted = page.waitForResponse(r => r.url().endsWith(path + '/run-now'))
+  await page.getByRole('button', { name:'确认执行' }).click()
+  const { executionId } = await (await accepted).json()
+  const detail = '/executions/' + executionId
+  await expect.poll(() => read(request, a + detail), {timeout:35_000, intervals:[500]}).toMatchObject({
+    status:'SUCCESS', triggerType:'MANUAL', scheduledTime:null, resourceId, attempts:[{exitCode:0}]
+  })
+  const actual = await read(request, b + detail) as {
+    attempts:{ nodeId:string, executorId:string, durationMillis:number, attemptDurationMillis:number }[]
+  }
+  const attempt = actual.attempts[0]
+  expect(attempt).toMatchObject({ nodeId:expect.any(String), executorId:expect.any(String), exitCode:0,
+    startedAt:expect.any(String), endedAt:expect.any(String), durationMillis:expect.any(Number),
+    attemptDurationMillis:expect.any(Number) })
+  expect(attempt.attemptDurationMillis).toBeGreaterThanOrEqual(attempt.durationMillis)
+  expect(await read(request, admin + '/api' + detail)).toMatchObject(actual)
+  const drawer = page.getByRole('dialog')
+  await expect(drawer).toContainText('手动受理时间')
+  await expect(drawer).toContainText(attempt.nodeId, { timeout:10_000 })
+  await expect(drawer).toContainText(attempt.executorId)
+  await expect(drawer.getByText('尝试总耗时', { exact:true }).locator('+ dd')).toHaveText(attempt.attemptDurationMillis + ' 毫秒')
+  await expect(drawer.getByText('运行耗时', { exact:true }).locator('+ dd')).toHaveText(attempt.durationMillis + ' 毫秒')
+  await expect(drawer.getByText('退出码', { exact:true }).locator('+ dd')).toHaveText('0')
+})
+
 test('AC05 从 Cron 新建计划，跨实例追踪首次执行、尝试和消息', async ({ page, request }) => {
   test.setTimeout(150_000)
 

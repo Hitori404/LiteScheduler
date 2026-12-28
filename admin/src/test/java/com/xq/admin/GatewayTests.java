@@ -110,6 +110,30 @@ class GatewayTests {
     }
 
     @Test
+    void programActionsUseOnlyTheServerCredentialAndKeepManualKeys() throws Exception {
+        String body = "{\"requestId\":\"36594e3e-f731-461b-bccc-e1a3b55c951a\"}";
+        scheduler.createContext("/", exchange -> {
+            try (exchange) {
+                if (!"test-token".equals(exchange.getRequestHeaders().getFirst("X-Admin-Token"))
+                        || (exchange.getRequestURI().getPath().endsWith("run-now")
+                        && !body.equals(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                byte[] data = "{\"executionId\":\"9007199254740993\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, data.length);
+                exchange.getResponseBody().write(data);
+            }
+        });
+        for (var request : List.of(post("/api/scheduler/jobs"), put("/api/scheduler/jobs/7"), post("/api/scheduler/jobs/7/pause"),
+                post("/api/scheduler/jobs/7/resume"), post("/api/scheduler/jobs/7/run-now"), post("/api/scheduler/executions/42/cancel"))) {
+            http.perform(request.header("X-Admin-Token", "forged").contentType("application/json").content(body))
+                    .andExpect(status().is2xxSuccessful()).andExpect(header().doesNotExist("X-Admin-Token"))
+                    .andExpect(jsonPath("$.executionId").value("9007199254740993"));
+        }
+    }
+
+    @Test
     void retryKeepsInternalCredentialsAndConflictDetailOnOneHop() throws Exception {
         scheduler.createContext("/executions/42/retry-now", exchange -> {
             if (!"test-token".equals(exchange.getRequestHeaders().getFirst("X-Admin-Token"))

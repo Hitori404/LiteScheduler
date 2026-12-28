@@ -42,13 +42,31 @@ async function visit(path: string, respond: (url: URL, method: string, body?: st
   return view
 }
 
+it('只读详情区分手动受理、尝试领取和进程起止，显示真实零退出码', async () => {
+  const manual = { ...execution, scheduledTime:null, triggerType:'MANUAL', triggeredAt:'2026-12-20T16:01:00.000012Z',
+    executionMode:'PYTHON', resourceId:'9007199254740997', arguments:['上 月', ''], maxAttempts:2, timeoutSeconds:99 }
+  await visit('/executions?executionId=' + manual.executionId, url => {
+    if (url.pathname.endsWith('/' + manual.executionId)) return { ...manual, attempts:[{
+      attemptNo:1, claimedAt:manual.triggeredAt, result:'SUCCESS', nodeId:'node-b', executorId:'runner-3',
+      startedAt:'2026-12-20T16:01:02.124004Z', endedAt:'2026-12-20T16:01:03.008004Z',
+      finishedAt:'2026-12-20T16:01:03.111012Z', durationMillis:884, attemptDurationMillis:3111, exitCode:0,
+    }] }
+    return page([manual])
+  }, false)
+  const detail = document.querySelector('.detail')?.textContent
+  for (const field of ['手动受理时间', '2026-12-21 00:01:00', '9007199254740997', '上 月', '99 秒', '最多 2 次',
+    'node-b', 'runner-3', '00:01:02.124004', '00:01:03.008004', '884 毫秒', '3111 毫秒', '退出码0']) {
+    expect(detail).toContain(field)
+  }
+})
+
 it('按上海原定时间筛选执行快照，保留长编号并在修改范围时回到首页', async () => {
   const view = await visit('/executions?page=2&includeBenchmarks=true', ({ pathname, searchParams: q }) =>
     pathname === '/api/executions' && q.get('page') === '1' && q.get('includeBenchmarks') === 'true'
       && q.get('from') === '2026-12-20T16:00:00.000Z' && q.get('to') === '2026-12-21T16:00:00.000Z'
       ? page([execution]) : page([]))
-  await view.get('input[aria-label="原定触发起始时间"]').setValue('2026-12-21T00:00')
-  await view.get('input[aria-label="原定触发结束时间"]').setValue('2026-12-22T00:00')
+  await view.get('input[aria-label="触发起始时间"]').setValue('2026-12-21T00:00')
+  await view.get('input[aria-label="触发结束时间"]').setValue('2026-12-22T00:00')
   await view.get('form').trigger('submit')
   await flushPromises()
   expect(view.text()).toContain('9007199254740993')

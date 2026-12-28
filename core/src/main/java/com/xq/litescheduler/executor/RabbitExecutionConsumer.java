@@ -33,6 +33,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** 接收共享队列的执行消息，按数据库处理结果手动确认本次投递。 */
 @Component
@@ -46,6 +47,8 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     private BenchmarkEvents benchmarkEvents;
     @Autowired(required = false)
     private BenchmarkDelivery benchmarkDelivery;
+    @Autowired(required = false)
+    private ProgramRunner runner;
 
     /**
      * 设置消息解析和执行事务。
@@ -120,7 +123,8 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     private void Execute(ExecutionMessage message, Channel channel) throws IOException, InterruptedException {
         UUID deliveryToken = UUID.randomUUID();
         JobExecution jobExecution = null;
-        FutureTask<Void> work = null;
+        FutureTask<ProgramResult> work = null;
+        AtomicLong expires = new AtomicLong();
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
         ScheduledFuture<?> cancellation = null;
         try {
@@ -147,8 +151,9 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
                         Thread.sleep(1000);
                         continue;
                     }
+                    expires.set(System.currentTimeMillis() + TimeUnit.NANOSECONDS.toMillis(remainingNanos));
                     if (work == null) {
-                        work = StartWork(message, jobExecution);
+                        work = StartWork(message, jobExecution, expires);
                     }
                     if (cancellation != null) {
                         cancellation.cancel(false);
@@ -181,7 +186,7 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param remainingNanos 以数据库为准的剩余纳秒数
      * @return 续租时可替换的中断计划
      */
-    private ScheduledFuture<?> CancelAtDeadline(ScheduledExecutorService timer, FutureTask<Void> work, long remainingNanos) {
+    private ScheduledFuture<?> CancelAtDeadline(ScheduledExecutorService timer, FutureTask<?> work, long remainingNanos) {
         return timer.schedule(new Runnable() {
             /** 中断尚未完成的任务。无入参，无返回值。 */
             @Override
@@ -194,7 +199,7 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     /** 使用本次投递凭证领取消息，返回可执行的快照。已确认尝试冲突时告警并跳过。 */
     private Optional<JobExecution> Claim(ExecutionMessage message, UUID deliveryToken) {
         try {
-            return transaction.Claim(message, deliveryToken);
+            return transaction.Claim(message, deliveryToken, () -> runner != null && runner.ready());
         } catch (DuplicateKeyException exception) {
             if (!transaction.AttemptExists(message)) {
                 throw exception;
@@ -205,32 +210,35 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
     }
 
     /** 根据消息和已提交的快照启动虚拟线程，返回可中断且保留业务结果的任务。 */
-    private FutureTask<Void> StartWork(ExecutionMessage message, JobExecution jobExecution) {
-        FutureTask<Void> work = new FutureTask<>(new Runnable() {
-            /** 在事务外执行一次打印。无入参，无返回值。 */
-            @Override
-            public void run() {
-                if (benchmarkEvents != null) {
-                    benchmarkEvents.Start(message);
-                }
-                Print(message, jobExecution);
+    private FutureTask<ProgramResult> StartWork(ExecutionMessage message, JobExecution jobExecution, AtomicLong expires) {
+        FutureTask<ProgramResult> work = new FutureTask<>(() -> {
+            if (jobExecution.resourceId() != null) {
+                return runner.run(jobExecution, expires::get, () -> {
+                    long before = System.currentTimeMillis();
+                    long remaining = transaction.RemainingLeaseMicros(message);
+                    return Math.min(expires.get(), before + TimeUnit.MICROSECONDS.toMillis(remaining));
+                });
             }
-        }, null);
+            if (benchmarkEvents != null) {
+                benchmarkEvents.Start(message);
+            }
+            Print(message, jobExecution);
+            return null;
+        });
         Thread.startVirtualThread(work);
         return work;
     }
 
     /** 根据消息和业务任务等待一个续租周期，仅结果提交成功时返回 true，其他情况需重查执行权。 */
-    private boolean WaitAndFinish(ExecutionMessage message, FutureTask<Void> work) throws InterruptedException {
-        Throwable failure = null;
+    private boolean WaitAndFinish(ExecutionMessage message, FutureTask<ProgramResult> work) throws InterruptedException {
         try {
-            work.get(transaction.RenewalIntervalMillis(), TimeUnit.MILLISECONDS);
+            var result = work.get(transaction.RenewalIntervalMillis(), TimeUnit.MILLISECONDS);
+            return result == null ? transaction.Finish(message, null) : transaction.finishProgram(message, result);
         } catch (TimeoutException | CancellationException exception) {
             return false;
         } catch (ExecutionException exception) {
-            failure = exception.getCause();
+            return transaction.Finish(message, exception.getCause());
         }
-        return transaction.Finish(message, failure);
     }
 
     /**

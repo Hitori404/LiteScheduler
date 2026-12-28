@@ -80,10 +80,11 @@ class Compose {
     }
 
     void apply(Instance target, Action action) {
+        String runner = target.service.replace("app-", "runner-");
         if (action == Action.START) {
-            run(45, "up", "-d", "--no-deps", "--no-build", target.service);
+            run(45, "up", "-d", "--no-deps", "--no-build", runner, target.service);
         } else {
-            run(45, action.command, target.service);
+            run(45, action.command, target.service, runner);
         }
     }
 

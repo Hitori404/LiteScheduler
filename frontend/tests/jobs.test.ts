@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { h, nextTick } from 'vue'
@@ -12,6 +12,7 @@ const endpoint = '/api/scheduler/jobs'
 const job = { jobId: '9007199254740993', jobName: '每日报表', enabled: true, nextFireTime: '2026-02-05T00:00:00Z', version: 0, cronExpression: '0 0 8 * * *' }
 let app: VueWrapper
 afterEach(() => {
+  vi.restoreAllMocks()
   axios.defaults.adapter = adapter
   app?.unmount()
   document.body.replaceChildren()
@@ -47,7 +48,7 @@ async function click(name: string) {
   await nextTick()
 }
 async function input(name: string, value: string) {
-  const el = document.querySelector<HTMLInputElement>('input[aria-label="' + name + '"]')!
+  const el = document.querySelector<HTMLInputElement | HTMLTextAreaElement>('input[aria-label="' + name + '"], textarea[aria-label="' + name + '"]')!
   el.value = value
   el.dispatchEvent(new Event('input', { bubbles: true }))
   await nextTick()
@@ -80,6 +81,83 @@ it('按名称检索全库并回到第一页，长编号完整传给执行记录'
   router.back()
   await flushPromises()
   expect(visible()).toContain('定时通知')
+})
+
+it('选用已有可用脚本，保留空参数、空格、中文和编号，默认只运行一次', async () => {
+  const submitted: unknown[] = []
+  await visit(({url, params, data, method}) => {
+    if (url === '/api/cluster') return [200, { writable: true }]
+    if (url === '/api/jobs') return [200, {items: [], total: 0}]
+    if (url === '/api/resources' && params.readyOnly) return [200, {items:[
+      {resourceId:job.jobId, fileName:'report.py', status:'READY'},
+      {resourceId:'13', fileName:'invalid.py', status:'FAILED'}
+    ], total:2}]
+    if (method === 'post' && url === endpoint) {
+      submitted.push(JSON.parse(data))
+      return [201, job]
+    }
+    return [404, {}]
+  })
+  await click('新建任务')
+  await input('新任务名称', '每日报表')
+  await input('Cron 表达式', job.cronExpression)
+  await click('Python 脚本')
+  await click('保存')
+  expect(submitted).toHaveLength(0)
+  expect(visible()).not.toContain('invalid.py')
+  await click('report.py #' + job.jobId)
+  await click('添加参数')
+  await input('参数 1', ' 华 东 ')
+  await click('添加参数')
+  await click('保存')
+  expect(submitted).toEqual([{jobName:job.jobName, cronExpression:job.cronExpression, resourceId:job.jobId,
+    executionMode:'PYTHON', arguments:[' 华 东 ', ''], timeoutSeconds:300, maxAttempts:1}])
+})
+
+it('编辑时按原编号核对已绑定的脚本，包括不在资源首页的旧文件', async () => {
+  const plan = { ...job, executionMode:'PYTHON', resourceId:'9007199254740999', arguments:['一 月'] }
+  await visit(({url, params}) => {
+    if (url === '/api/cluster') return [200, {writable:true}]
+    if (url === '/api/jobs') return [200, {items:[plan], total:1}]
+    if (url === endpoint + '/' + job.jobId) return [200, plan]
+    if (url === '/api/resources' && params.readyOnly && params.resourceId === plan.resourceId) {
+      return [200, {items:[{resourceId:plan.resourceId, fileName:'旧日报.py', status:'READY'}], total:1}]
+    }
+    return [404, {}]
+  })
+  await click('编辑')
+  expect(button('旧日报.py #' + plan.resourceId).getAttribute('aria-pressed')).toBe('true')
+})
+
+it.each([true, false])('从资源中心查暂停计划，立即执行应答丢失时只允许复用请求编号，允许会话存储 %s', async allowed => {
+  if (!allowed) {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('存储已禁用') })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('存储已禁用') })
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => { throw new Error('存储已禁用') })
+  }
+  const submitted: string[] = []
+  const router = await visit(({url, params, data}) => {
+    if (url === '/api/cluster') return [200, {writable:true}]
+    if (url === '/api/jobs' && params.resourceId === '111') return [200, {items:[{...job, enabled:false,
+      executionMode:'PYTHON',resourceId:'111',arguments:['分区 A'],maxAttempts:2,timeoutSeconds:60}],total:1}]
+    if (url === endpoint + '/' + job.jobId + '/run-now') {
+      submitted.push(JSON.parse(data).requestId)
+      return submitted.length === 1 ? [502, {}] : [200, {executionId:'9007199254740995'}]
+    }
+    return [404, {}]
+  }, '/jobs?resourceId=111')
+  expect(visible()).toContain('已暂停')
+  await click('立即执行')
+  expect(visible()).toContain('分区 A')
+  expect(submitted).toHaveLength(0)
+  await click('确认执行')
+  expect(submitted).toHaveLength(1)
+  await click('返回')
+  await click('立即执行')
+  await click('用原请求重试')
+  expect(submitted[0]).toMatch(/^[0-9a-f-]{36}$/)
+  expect(submitted).toEqual([submitted[0], submitted[0]])
+  expect(router.currentRoute.value.query.executionId).toBe('9007199254740995')
 })
 
 it('新建只提交校验和修剪后的名称、规则，服务端无触发点时允许修改后提交', async () => {

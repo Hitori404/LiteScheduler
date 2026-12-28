@@ -49,8 +49,45 @@ class QueryTests {
                     sent_at DATETIME, claim_token VARCHAR);
                 INSERT INTO job_outbox VALUES
                     (701, 42, 1, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret'),
-                    (702, 42, 2, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret')
+                    (702, 42, 2, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret');
+                ALTER TABLE scheduler_job ADD (resource_id BIGINT, program_arguments VARCHAR,
+                    timeout_seconds INT, max_attempts INT DEFAULT 3);
+                ALTER TABLE job_execution ADD (created_at DATETIME(6), resource_id BIGINT, program_arguments VARCHAR,
+                    timeout_seconds INT, max_attempts INT DEFAULT 3);
+                ALTER TABLE job_attempt ADD (node_id VARCHAR, exit_code INT, started_at DATETIME(6), ended_at DATETIME(6))
                 """).update();
+    }
+
+    @Test
+    void pausedReferencesAndManualSnapshotsAreQueryableByResourceAndAcceptanceTime() throws Exception {
+        jdbc.sql("""
+                UPDATE scheduler_job SET enabled=FALSE,resource_id=9007199254740993,
+                    program_arguments='["月报", "a b"]',timeout_seconds=60,max_attempts=1 WHERE job_id=1;
+                UPDATE job_execution SET resource_id=42,program_arguments='["旧"]',timeout_seconds=300,
+                    scheduled_time=NULL,created_at='2026-12-20 16:01:01.000012' WHERE execution_id=42;
+                UPDATE job_attempt SET node_id='node-b',exit_code=0,started_at='2026-12-20 16:01:01.000500',
+                    ended_at='2026-12-20 16:01:01.050510' WHERE execution_id=42 AND attempt_no=2
+                """).update();
+        read("/api/jobs?resourceId=9007199254740993")
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].enabled").value(false))
+                .andExpect(jsonPath("$.items[0].executionMode").value("PYTHON"))
+                .andExpect(jsonPath("$.items[0].resourceId").value("9007199254740993"))
+                .andExpect(jsonPath("$.items[0].arguments[1]").value("a b"));
+        read("/api/jobs?resourceId=0").andExpect(status().isBadRequest());
+        String range = "?from=2026-12-20T16:00:00Z&to=2026-12-20T16:02:00Z";
+        read("/api/executions" + range).andExpect(jsonPath("$.items[0].executionId").value(42))
+                .andExpect(jsonPath("$.items[0].triggerType").value("MANUAL"));
+        read("/api/overview" + range + "&bucket=minute")
+                .andExpect(jsonPath("$.buckets[1].statusCounts.SUCCESS").value(1));
+        read("/api/executions/42").andExpect(jsonPath("$.triggeredAt").value("2026-12-20T16:01:01.000012Z"))
+                .andExpect(jsonPath("$.resourceId").value("42")).andExpect(jsonPath("$.arguments[0]").value("旧"))
+                .andExpect(jsonPath("$.timeoutSeconds").value(300)).andExpect(jsonPath("$.maxAttempts").value(3))
+                .andExpect(jsonPath("$.attempts[1].nodeId").value("node-b"))
+                .andExpect(jsonPath("$.attempts[1].exitCode").value(0))
+                .andExpect(jsonPath("$.attempts[1].durationMillis").value(50))
+                .andExpect(jsonPath("$.attempts[0].attemptDurationMillis").value(0))
+                .andExpect(jsonPath("$.attempts[0].durationMillis").doesNotExist())
+                .andExpect(jsonPath("$.attempts[0].exitCode").doesNotExist());
     }
 
     @Test
@@ -115,6 +152,8 @@ class QueryTests {
         read("/api/resources?requestId=a4762494-f1d2-4574-93e2-df57d66942a5")
                 .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].resourceId").value("3"));
         read("/api/resources?resourceId=0").andExpect(status().isBadRequest());
+        read("/api/resources?readyOnly=true").andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].resourceId").value("3"));
         read("/api/resources?size=101").andExpect(status().isBadRequest());
         read("/api/resources/3/download").andExpect(status().isNotFound());
     }
