@@ -10,6 +10,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.ProxySelector;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -55,16 +56,19 @@ public class SchedulerGateway {
             if (!ready(base)) {
                 continue;
             }
-            var request = HttpRequest.newBuilder(URI.create(base + path))
-                    .timeout(Duration.ofSeconds(internal ? 24 : 6));
+            var request = HttpRequest.newBuilder(URI.create(base + path));
             if (internal) {
                 request.header("X-Admin-Token", token);
             }
-            if (body != null) {
-                request.header("Content-Type", "application/json");
+            if (body instanceof InputStream stream) {
+                request.header("Content-Type", "application/octet-stream").timeout(Duration.ofMinutes(3))
+                        .method(method, HttpRequest.BodyPublishers.ofInputStream(() -> stream));
+            } else {
+                if (body != null) request.header("Content-Type", "application/json");
+                request.timeout(Duration.ofSeconds(internal ? 24 : 6))
+                        .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                                : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)));
             }
-            request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
-                    : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)));
             try {
                 var response = client.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
                 int code = response.statusCode();

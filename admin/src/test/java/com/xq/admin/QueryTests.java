@@ -87,6 +87,39 @@ class QueryTests {
     }
 
     @Test
+    void findProgramsByLiteralNameIdOrOriginalRequestWithoutExposingStorage() throws Exception {
+        jdbc.sql("""
+                CREATE TABLE program_resource (resource_id BIGINT PRIMARY KEY, request_id VARCHAR,
+                  file_name VARCHAR, entry_point VARCHAR, size_bytes BIGINT, status VARCHAR,
+                  failure_reason VARCHAR, created_at DATETIME, object_key VARCHAR, bucket VARCHAR, sha256 VARCHAR);
+                INSERT INTO program_resource VALUES
+                  (2, 'c2cf674d-a9da-476f-8d54-49f51b194e82', 'ab.py', 'ab.py', 9, 'PREPARING', NULL,
+                   '2026-12-27 01:00:00', 'hidden', 'private', 'secret'),
+                  (3, 'a4762494-f1d2-4574-93e2-df57d66942a5', 'a_b.py', 'a_b.py', 9, 'READY', NULL,
+                   '2026-12-27 02:00:00', 'hidden', 'private', 'secret'),
+                  (9007199254740993, '36594e3e-f731-461b-bccc-e1a3b55c951a', 'a_b.py', 'a_b.py', 16,
+                   'FAILED', '程序文件保存失败', '2026-12-27 03:00:00', 'hidden', 'private', 'secret')
+                """).update();
+        read("/api/resources?fileName=a_b&size=1").andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(2))
+                .andExpect(jsonPath("$.items[0].resourceId").value("9007199254740993"))
+                .andExpect(jsonPath("$.items[0].entryPoint").value("a_b.py"))
+                .andExpect(jsonPath("$.items[0].status").value("FAILED"))
+                .andExpect(jsonPath("$.items[0].failureReason").value("程序文件保存失败"))
+                .andExpect(jsonPath("$.items[0].createdAt").value("2026-12-27T03:00:00Z"))
+                .andExpect(jsonPath("$.items[0].objectKey").doesNotExist())
+                .andExpect(jsonPath("$.items[0].bucket").doesNotExist())
+                .andExpect(jsonPath("$.items[0].sha256").doesNotExist());
+        read("/api/resources?resourceId=9007199254740993").andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].sizeBytes").value(16));
+        read("/api/resources?requestId=a4762494-f1d2-4574-93e2-df57d66942a5")
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].resourceId").value("3"));
+        read("/api/resources?resourceId=0").andExpect(status().isBadRequest());
+        read("/api/resources?size=101").andExpect(status().isBadRequest());
+        read("/api/resources/3/download").andExpect(status().isNotFound());
+    }
+
+    @Test
     void filtersBeforePagingAndExcludesRegisteredJobsByDefault() throws Exception {
         read("/api/jobs?page=2").andExpect(status().isOk()).andExpect(jsonPath("$.total").value(21))
                 .andExpect(jsonPath("$.items[0].jobId").value(21));

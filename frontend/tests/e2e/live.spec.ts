@@ -19,9 +19,8 @@ async function read(request: APIRequestContext, url: string) {
   return decode(await response.text())
 }
 
-test('AC05 从 Cron 新建计划，跨实例追踪首次执行、尝试和消息', async ({ page, request, baseURL }) => {
+test.beforeEach(async ({ request, baseURL }) => {
   test.skip(process.env.LITESCHEDULER_LIVE !== 'litescheduler-it', '仅在专用测试项目上显式启用')
-  test.setTimeout(150_000)
   expect(baseURL).toBe(admin)
   expect(await read(request, admin + '/api/admin/ready')).toMatchObject({ ready: true, testProject: true })
   const nodeA = await read(request, a + '/ready') as { nodeId: string }
@@ -29,6 +28,39 @@ test('AC05 从 Cron 新建计划，跨实例追踪首次执行、尝试和消息
   expect(nodeA.nodeId).toBeTruthy()
   expect(nodeB.nodeId).toBeTruthy()
   expect(nodeB.nodeId).not.toBe(nodeA.nodeId)
+})
+
+test('资源中心通过本机 Admin 登记单脚本，原编号重发可找回，直接访问实例被拒绝', async ({ page, request }) => {
+  const fileName = '日报 + ' + randomUUID() + '.py'
+  const buffer = Buffer.from("print('测试')\n")
+  await page.goto('/#/dashboard')
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '资源中心' }).click()
+  await page.getByRole('button', { name: '上传脚本' }).click()
+  await page.getByLabel('选择 Python 脚本').setInputFiles({ name: fileName, mimeType: 'text/plain', buffer })
+  const posted = page.waitForResponse(r => r.url().startsWith(admin + '/api/resources?') && r.request().method() === 'POST')
+  await page.getByRole('button', { name: '确认上传' }).click()
+  const response = await posted
+  expect(response.status()).toBe(200)
+  const saved = await response.json()
+  expect(saved).toMatchObject({ fileName, entryPoint: fileName, sizeBytes: buffer.length, status: 'READY' })
+  expect(saved.resourceId).toMatch(/^[1-9]\d*$/)
+  await page.getByRole('button', { name: '按编号定位' }).click()
+  await expect(page.getByLabel('资源编号', { exact: true })).toHaveValue(saved.resourceId)
+  const row = page.getByRole('row').filter({ hasText: fileName })
+  await expect(row).toContainText('可用')
+  const payload = { data: buffer, headers: { 'Content-Type': 'application/octet-stream' }, maxRedirects: 0 }
+  const replay = await request.post(response.url(), payload)
+  expect(await replay.json()).toEqual(saved)
+  expect(await read(request, admin + '/api/resources?fileName=' + encodeURIComponent(fileName)))
+    .toMatchObject({ total: 1, items: [saved] })
+  for (const instance of [a, b]) {
+    const direct = await request.post(instance + '/resources' + new URL(response.url()).search, payload)
+    expect(direct.status()).toBe(403)
+  }
+})
+
+test('AC05 从 Cron 新建计划，跨实例追踪首次执行、尝试和消息', async ({ page, request }) => {
+  test.setTimeout(150_000)
 
   const jobName = 'AC05-' + randomUUID()
   await page.goto('/#/cron')

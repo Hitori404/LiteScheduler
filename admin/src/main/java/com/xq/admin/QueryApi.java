@@ -36,6 +36,26 @@ class QueryApi {
 
     record Page<T>(List<T> items, long total, int page, int size) {}
 
+    record Program(String resourceId, String fileName, String entryPoint, long sizeBytes, String status,
+                   String failureReason, @JsonFormat(pattern = SECONDS) LocalDateTime createdAt) {}
+
+    @GetMapping("/resources")
+    Page<Program> resources(@RequestParam(required = false) Long resourceId,
+                            @RequestParam(required = false) String fileName,
+                            @RequestParam(required = false) UUID requestId,
+                            @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", positive(resourceId));
+        params.put("name", fileName);
+        params.put("request", requestId == null ? null : requestId.toString());
+        return page("SELECT resource_id, file_name, entry_point, size_bytes, status, failure_reason, created_at ", """
+                FROM program_resource
+                WHERE (:id IS NULL OR resource_id = :id)
+                  AND (:name IS NULL OR LOCATE(:name, file_name) > 0)
+                  AND (:request IS NULL OR request_id = :request)
+                """, " ORDER BY resource_id DESC", params, page, size, Program.class);
+    }
+
     @GetMapping("/jobs")
     Page<Job> jobs(@RequestParam(required = false) Long jobId,
                    @RequestParam(required = false) String keyword,

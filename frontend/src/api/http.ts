@@ -5,7 +5,7 @@ function decode(raw: unknown) {
   if (typeof raw !== 'string') return raw
   return parse(raw, (key, value) => {
     if (!isLosslessNumber(value)) return value
-    if (/^(?:id|jobId|executionId|outboxId|messageId|version|.*Cursor)$/.test(key)) return value.toString()
+    if (/^(?:id|jobId|resourceId|executionId|outboxId|messageId|version|.*Cursor)$/.test(key)) return value.toString()
     return Number(value)
   })
 }
@@ -25,6 +25,7 @@ export class ApiError extends Error {
 const messages: Record<number, string> = {
   0: '网络中断或请求超时', 400: '提交的参数不正确', 403: '操作被拒绝',
   404: '目标不存在或明细已清理', 409: '状态或版本冲突，请刷新确认',
+  413: '请求内容超过大小上限',
   501: '当前版本暂不支持', 503: '服务未就绪'
 }
 
@@ -47,11 +48,12 @@ function failure(status: number, write: boolean, raw?: unknown) {
 
 async function request<T>(method: string, url: string, params?: object, signal?: AbortSignal, body?: object): Promise<T> {
   const writing = method !== 'GET'
+  const file = body instanceof File
   const { data, status } = await axios.request({
-    method, url, params, signal, data: body, timeout: writing ? 30000 : 12000,
-    headers: body ? { 'Content-Type': 'application/json' } : {},
+    method, url, params, signal, data: body, timeout: file ? 190000 : writing ? 30000 : 12000,
+    headers: body ? { 'Content-Type': file ? 'application/octet-stream' : 'application/json' } : {},
     paramsSerializer: { indexes: null },
-    transformRequest: data => data == null ? undefined : encode(data),
+    transformRequest: data => data == null || file ? data : encode(data),
     transformResponse: raw => raw,
     validateStatus: () => true
   }).catch(error => {
@@ -73,4 +75,8 @@ export function get<T>(path: string, params?: object, signal?: AbortSignal): Pro
 
 export function write<T>(method: 'POST' | 'PUT' | 'DELETE', path: string, body?: object): Promise<T> {
   return request<T>(method, path, undefined, undefined, body)
+}
+
+export function upload<T>(path: string, file: File, requestId: string): Promise<T> {
+  return request<T>('POST', path, { fileName: file.name, requestId }, undefined, file)
 }
