@@ -68,6 +68,9 @@ test('从可用脚本创建日报，暂停后按原参数试跑，两个实例�
     'assert sys.version_info[:2] == (3, 14)',
     'assert sys.argv[1:] == ["华 东", "", "--原样"]',
     'pathlib.Path("temporary.txt").write_text("ok")',
+    'print("上" * 23000 + "<b>标准输出</b>")',
+    'print("下" * 23000 + "<i>标准错误</i>", file=sys.stderr)',
+    'pathlib.Path("output/report.csv").write_text(",".join(sys.argv[1:]))',
   ].join('\n')
   const upload = await request.post(admin + '/api/resources', {
     params: { requestId:randomUUID(), fileName:file },
@@ -122,6 +125,29 @@ test('从可用脚本创建日报，暂停后按原参数试跑，两个实例�
   await expect(drawer.getByText('尝试总耗时', { exact:true }).locator('+ dd')).toHaveText(attempt.attemptDurationMillis + ' 毫秒')
   await expect(drawer.getByText('运行耗时', { exact:true }).locator('+ dd')).toHaveText(attempt.durationMillis + ' 毫秒')
   await expect(drawer.getByText('退出码', { exact:true }).locator('+ dd')).toHaveText('0')
+  const csv = drawer.getByRole('link', {name:'下载 report.csv'})
+  await expect(csv).toBeVisible({timeout:30_000})
+  await expect(drawer.locator('pre')).toHaveCount(2)
+  await expect(drawer.locator('pre b, pre i')).toHaveCount(0)
+  await expect(drawer.getByText('预览已截断', {exact:false})).toHaveCount(2)
+  const url = await csv.getAttribute('href')
+  const download = page.waitForEvent('download')
+  await csv.click()
+  const savedFile = await download
+  expect(savedFile.suggestedFilename()).toBe('report.csv')
+  expect(await (await import('node:fs/promises')).readFile(await savedFile.path(), 'utf8')).toBe('华 东,,--原样')
+  const viaCore = await read(request, admin + '/api/scheduler' + detail) as {outputs:unknown[]}
+  expect(await read(request, admin + '/api' + detail)).toMatchObject({outputs:viaCore.outputs})
+  expect(actual).not.toHaveProperty('outputs')
+  expect((await request.get(b + url!.slice(4))).status()).toBe(403)
+  expect((await request.get(admin + url!.replace('/attempts/1/', '/attempts/2/'))).status()).toBe(404)
+  expect((await request.get(admin + url + '?objectKey=test')).status()).toBe(400)
+  for (const [file, content] of [['stdout', '上'.repeat(23000) + '<b>标准输出</b>\n'],
+                                 ['stderr', '下'.repeat(23000) + '<i>标准错误</i>\n']]) {
+    const href = await drawer.getByRole('link', {name:'下载 ' + file + '.log'}).getAttribute('href')
+    const log = await request.get(admin + href)
+    expect((await log.body()).equals(Buffer.from(content))).toBe(true)
+  }
 })
 
 test('AC05 从 Cron 新建计划，跨实例追踪首次执行、尝试和消息', async ({ page, request }) => {

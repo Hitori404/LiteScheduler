@@ -68,7 +68,11 @@ class ProgramStorage {
         }
     }
 
-    private Verification verify(String bucket, String key, ScriptUpload script) {
+    void delete(String bucket, String key) {
+        client.deleteObject(b -> b.bucket(bucket).key(key));
+    }
+
+    Verification verify(String bucket, String key, ScriptUpload script) {
         return read(bucket, key, script, OutputStream.nullOutputStream());
     }
 
@@ -107,7 +111,8 @@ class ProgramStorage {
                         ? Verification.MATCH : Verification.MISMATCH;
             });
         } catch (S3Exception e) {
-            if (e.statusCode() == 404) return Verification.MISSING;
+            if (e.statusCode() == 404 && (e.awsErrorDetails() == null ||
+                    !"NoSuchBucket".equals(e.awsErrorDetails().errorCode()))) return Verification.MISSING;
             throw e;
         }
     }

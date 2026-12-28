@@ -21,7 +21,7 @@ if [[ "${LITE_CONSOLE:-false}" == true ]]; then
   secret=$(cat /run/program-client/litescheduler.programs.secret-key)
   cat > /run/program-store/s3.json.tmp <<JSON
 {"identities":[{"name":"programs","credentials":[{"accessKey":"$access","secretKey":"$secret"}],
- "actions":["Read:lite-programs","Write:lite-programs"]}]}
+ "actions":["Read:lite-programs","Write:lite-programs","Read:lite-logs","Write:lite-logs","Read:lite-artifacts","Write:lite-artifacts"]}]}
 JSON
   chmod 0400 /run/program-store/s3.json.tmp
   mv /run/program-store/s3.json.tmp /run/program-store/s3.json

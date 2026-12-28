@@ -1,6 +1,7 @@
 package com.xq.litescheduler.executor;
 
 import com.xq.litescheduler.leader.ClusterLeases;
+import com.xq.litescheduler.program.AttemptFiles;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.RowMapper;
@@ -27,6 +28,8 @@ public class ExecutionTransaction {
     private final String executorId = UUID.randomUUID().toString();
     @Autowired(required = false)
     private ClusterLeases cluster;
+    @Autowired(required = false)
+    private AttemptFiles files;
     private final int leaseSeconds;
     private final int maxRunSeconds;
     private final int retryBaseSeconds;
@@ -125,7 +128,7 @@ public class ExecutionTransaction {
                         """).params(message.executionId(), message.attemptNo(), executorId, deliveryToken.toString())
                         .query(Boolean.class).single();
                 if (committed && IsActive(message)) {
-                    return Optional.of(ReadSnapshot(message.executionId()));
+                    return Optional.of(ReadSnapshot(message.executionId(), deliveryToken));
                 }
                 return Optional.empty();
             }
@@ -139,11 +142,12 @@ public class ExecutionTransaction {
                 FROM job_execution WHERE execution_id = ?
                 """).params(cluster == null ? null : cluster.NodeId(), executorId, deliveryToken.toString(),
                 leaseSeconds, maxRunSeconds, maxRunSeconds, message.executionId()).update();
-        return Optional.of(ReadSnapshot(message.executionId()));
+        if (program && files != null) files.reserve(message.executionId(), message.attemptNo());
+        return Optional.of(ReadSnapshot(message.executionId(), deliveryToken));
     }
 
     /** 按执行编号读取调度时的快照，返回原任务和原计划时间。 */
-    private JobExecution ReadSnapshot(long executionId) {
+    private JobExecution ReadSnapshot(long executionId, UUID deliveryToken) {
         return jdbcClient.sql("""
                 SELECT job_id, job_name, COALESCE(scheduled_time,created_at) AS scheduled_time,
                        resource_id, program_arguments FROM job_execution WHERE execution_id = ?
@@ -154,7 +158,7 @@ public class ExecutionTransaction {
                 LocalDateTime scheduledTime = resultSet.getObject("scheduled_time", LocalDateTime.class);
                 return new JobExecution(resultSet.getLong("job_id"), resultSet.getString("job_name"),
                         scheduledTime.toInstant(ZoneOffset.UTC), resultSet.getObject("resource_id", Long.class),
-                        resultSet.getString("program_arguments"));
+                        resultSet.getString("program_arguments"), resultSet.getObject("resource_id") == null ? null : deliveryToken);
             }
         }).single();
     }

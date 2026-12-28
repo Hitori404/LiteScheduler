@@ -4,6 +4,9 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.http.HttpStatus;
 import tools.jackson.databind.JsonNode;
 
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -70,7 +73,16 @@ class SchedulerApi {
 
     @GetMapping("/api/scheduler/executions/{id}")
     JsonNode detail(@PathVariable long id) {
-        return gateway.send("GET", "/executions/" + id, null, false);
+        return gateway.call("GET", "/executions/" + id, null);
+    }
+
+    @GetMapping("/api/executions/{id}/attempts/{attempt}/files/{file}")
+    void file(@PathVariable long id, @PathVariable int attempt, @PathVariable UUID file,
+              HttpServletRequest request, HttpServletResponse response) throws IOException {
+        if (id < 1 || attempt < 1 || request.getQueryString() != null) {
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "下载参数无效");
+        }
+        gateway.download("/executions/" + id + "/attempts/" + attempt + "/files/" + file, response);
     }
 
     @PostMapping("/api/scheduler/executions/{id}/cancel")
