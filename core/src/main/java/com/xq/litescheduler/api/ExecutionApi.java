@@ -1,6 +1,5 @@
 package com.xq.litescheduler.api;
 
-import com.xq.litescheduler.executor.ExecutionTransaction;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -17,7 +16,9 @@ import java.util.Optional;
 public class ExecutionApi {
 
     private static final String selectExecution = """
-            SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, next_retry_time
+            SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, next_retry_time,
+                   COALESCE(scheduled_time, created_at) AS triggered_at,
+                   resource_id, program_arguments, timeout_seconds, max_attempts
             FROM job_execution
             """;
     private final JdbcClient jdbcClient;
@@ -53,7 +54,8 @@ public class ExecutionApi {
     public ExecutionDetails Get(@PathVariable long executionId) {
         ExecutionView execution = Read(executionId, false);
         List<AttemptView> attempts = jdbcClient.sql("""
-                SELECT attempt_no, claimed_at, finished_at, result, error_message
+                SELECT attempt_no, claimed_at, finished_at, result, error_message,
+                       executor_id, node_id, exit_code, started_at, ended_at
                 FROM job_attempt WHERE execution_id = ? ORDER BY attempt_no
                 """).param(executionId).query(AttemptView.class).list();
         return new ExecutionDetails(execution, attempts);
@@ -72,7 +74,7 @@ public class ExecutionApi {
         }
         ExecutionView current = Read(executionId, true);
         if (!"RETRY_WAIT".equals(current.status()) || current.currentAttempt() != expected.intValue()
-                || current.currentAttempt() >= ExecutionTransaction.maxAttempts || current.nextRetryTime() == null) {
+                || current.currentAttempt() >= current.maxAttempts() || current.nextRetryTime() == null) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "执行状态或尝试编号已变化，请重新查询");
         }
         jdbcClient.sql("""
@@ -85,8 +87,10 @@ public class ExecutionApi {
     /** 锁定指定执行后取消排队或业务重试。已取消时直接返回原结果。 */
     @PostMapping("/executions/{executionId}/cancel")
     @Transactional
-    public ExecutionView Cancel(@PathVariable long executionId) {
+    public ExecutionView Cancel(@PathVariable long executionId,
+                                @RequestHeader(value = "X-Admin-Token", required = false) String supplied) {
         ExecutionView execution = Read(executionId, true);
+        if (execution.resourceId() != null) AdminAccess.require(token, supplied);
         if ("CANCELLED".equals(execution.status())) {
             return execution;
         }

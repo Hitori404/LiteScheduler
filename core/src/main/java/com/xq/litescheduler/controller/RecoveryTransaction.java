@@ -51,9 +51,8 @@ public class RecoveryTransaction {
                 UPDATE job_execution SET status = 'WAITING', current_attempt = current_attempt + 1,
                                          next_retry_time = NULL
                 WHERE execution_id = ? AND shard_id = ? AND status = 'RETRY_WAIT'
-                  AND current_attempt = ? AND current_attempt < ? AND next_retry_time <= UTC_TIMESTAMP(6)
-                """).params(candidate.executionId(), shard.shardId(), candidate.attemptNo(),
-                        ExecutionTransaction.maxAttempts).update();
+                  AND current_attempt = ? AND current_attempt < max_attempts AND next_retry_time <= UTC_TIMESTAMP(6)
+                """).params(candidate.executionId(), shard.shardId(), candidate.attemptNo()).update();
         if (updated == 0) {
             return false;
         }

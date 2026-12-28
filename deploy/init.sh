@@ -9,30 +9,21 @@ password=$(cat /run/db-client/spring.datasource.password)
 
 # 用同一份建表脚本生成参照结构。忽略自增水位、注释、列位置及运行时行数。
 reference=lite_reference_$(openssl rand -hex 10)
+probe=lite_probe_$(openssl rand -hex 10)
 "${client[@]}" -e "CREATE DATABASE $reference"
-trap '"${client[@]}" -e "DROP DATABASE $reference"' EXIT
+trap '"${client[@]}" -e "DROP DATABASE $reference; DROP DATABASE IF EXISTS $probe"' EXIT
 "${client[@]}" "$reference" < /schema.sql
 if [[ "$LITE_MEASURE" == true ]]; then
   [[ "$database" == lite_bench ]] || { echo "Benchmark requires lite_bench" >&2; exit 1; }
   "${client[@]}" "$reference" < /deploy/measure.sql
 fi
-count=$("${client[@]}" "$database" -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()")
-if [[ "$count" == 0 ]]; then
-  "${client[@]}" "$database" < /schema.sql
-  if [[ "$LITE_MEASURE" == true ]]; then
-    "${client[@]}" "$database" < /deploy/measure.sql
-  fi
-fi
-
 if [[ "${LITE_CONSOLE:-false}" == true ]]; then
   [[ "$database" == lite_scheduler && "$LITE_MEASURE" != true ]] || exit 1
   "${client[@]}" "$reference" < /deploy/batches.sql
-  "${client[@]}" "$database" < /deploy/batches.sql
   "${client[@]}" "$reference" < /deploy/programs.sql
-  "${client[@]}" "$database" < /deploy/programs.sql
 fi
 
-# 入参为库名。按表、列、索引的完整定义排序，输出可重复比较的结构签名。
+# 入参为库名。比较表、列、索引以及执行来源与领取约束的完整定义。
 SchemaSignature() {
   "${client[@]}" "$1" -e "
     SELECT table_name,engine FROM information_schema.tables
@@ -41,15 +32,46 @@ SchemaSignature() {
       FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY table_name,column_name;
     SELECT table_name,index_name,non_unique,seq_in_index,column_name,sub_part,collation,index_type,is_visible,expression
       FROM information_schema.statistics WHERE table_schema=DATABASE() ORDER BY table_name,index_name,seq_in_index;
+    SELECT t.enforced,c.check_clause
+      FROM information_schema.table_constraints t JOIN information_schema.check_constraints c
+        USING (constraint_schema,constraint_name)
+      WHERE t.table_schema=DATABASE() AND t.table_name='job_execution' AND t.constraint_type='CHECK'
+      ORDER BY c.check_clause,t.enforced;
   " | sha256sum
 }
 
-expected=$(SchemaSignature "$reference")
-actual=$(SchemaSignature "$database")
-if [[ "$actual" != "$expected" ]]; then
+# 先在仅有表结构的副本试跑。MySQL 的 ALTER TABLE 会隐式提交，不能靠回滚保护异常旧库。
+UpgradeDatabase() {
+  "${client[@]}" "$1" < /deploy/upgrade-execution.sql || return 1
+  if [[ "${LITE_CONSOLE:-false}" == true ]]; then
+    "${client[@]}" "$1" < /deploy/batches.sql || return 1
+    "${client[@]}" "$1" < /deploy/programs.sql || return 1
+  fi
+}
+
+SchemaMismatch() {
   echo "schema mismatch: back up the database and follow docs/启动与建表.md. Check upgrade_scheduler_shards.sql and required indexes." >&2
   exit 1
+}
+
+expected=$(SchemaSignature "$reference")
+tables=$("${client[@]}" "$database" -e "SHOW TABLES")
+if [[ -z "$tables" ]]; then
+  "${client[@]}" "$database" < /schema.sql
+  if [[ "$LITE_MEASURE" == true ]]; then
+    "${client[@]}" "$database" < /deploy/measure.sql
+  fi
+elif [[ "$(SchemaSignature "$database")" != "$expected" ]]; then
+  "${client[@]}" -e "CREATE DATABASE $probe"
+  while IFS= read -r table; do
+    [[ "$table" =~ ^[a-z][a-z0-9_]*$ ]] || SchemaMismatch
+    "${client[@]}" -e "CREATE TABLE $probe.$table LIKE $database.$table" || SchemaMismatch
+  done <<< "$tables"
+  UpgradeDatabase "$probe" || SchemaMismatch
+  [[ "$(SchemaSignature "$probe")" == "$expected" ]] || SchemaMismatch
 fi
+UpgradeDatabase "$database"
+[[ "$(SchemaSignature "$database")" == "$expected" ]] || SchemaMismatch
 ready=$("${client[@]}" "$database" -e "
   SELECT (SELECT COUNT(*)=1 AND MIN(lease_id)=1 FROM leader_lease)
      AND (SELECT COUNT(*)=16 AND MIN(shard_id)=0 AND MAX(shard_id)=15 FROM scheduler_shard)

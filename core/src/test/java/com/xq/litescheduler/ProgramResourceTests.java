@@ -1,5 +1,9 @@
 package com.xq.litescheduler;
 
+import com.xq.litescheduler.program.ProgramRegistry;
+import com.xq.litescheduler.executor.JobExecution;
+import com.xq.litescheduler.executor.ProgramRunner;
+import tools.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
@@ -17,8 +21,13 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
+import java.nio.channels.Channels;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Map;
@@ -36,6 +45,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -57,6 +67,8 @@ class ProgramResourceTests {
     private static volatile Runnable beforeMissingResponse;
     @Autowired JdbcClient jdbc;
     @Autowired MockMvc http;
+    @Autowired ProgramRegistry programs;
+    @Autowired ObjectMapper json;
 
     @DynamicPropertySource
     static void storage(DynamicPropertyRegistry properties) throws IOException {
@@ -122,6 +134,84 @@ class ProgramResourceTests {
     private MockHttpServletRequestBuilder upload(String name, String id, String text) {
         return post("/resources").param("fileName", name).param("requestId", id)
                 .contentType("application/octet-stream").content(text);
+    }
+
+    @Test
+    void executionFetchChecksTheRegisteredBytesAndDistinguishesTemporaryFailure() throws Exception {
+        http.perform(upload("report.py", UUID.randomUUID().toString(), "print(41)")
+                .header("X-Admin-Token", "program-test")).andExpect(status().isOk());
+        long id = 9007199254740993L;
+        Path local;
+        try (var script = programs.fetch(id)) {
+            local = script.path();
+            assertThat(java.nio.file.Files.readString(local)).isEqualTo("print(41)");
+        }
+        assertThat(local).doesNotExist();
+        unavailable = true;
+        assertThatThrownBy(() -> programs.fetch(id)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("暂时");
+        unavailable = false;
+        objects.values().iterator().next()[0] ^= 1;
+        assertThatThrownBy(() -> programs.fetch(id)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("校验");
+        objects.clear();
+        assertThatThrownBy(() -> programs.fetch(id)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("缺失");
+        jdbc.sql("UPDATE program_resource SET entry_point='../report.py'").update();
+        assertThatThrownBy(() -> programs.fetch(id)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("入口");
+        jdbc.sql("UPDATE program_resource SET file_name='  .py',entry_point='  .py'").update();
+        assertThatThrownBy(() -> programs.fetch(id)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("入口");
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(20)
+    void aListeningSocketIsNotReadyUntilTheSupervisorResponds(@TempDir Path temp) throws Exception {
+        var socket = UnixDomainSocketAddress.of(temp.resolve("probe.sock"));
+        var runner = new ProgramRunner(programs, json, socket.getPath().toString());
+        try (var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            server.bind(socket);
+            assertThat(runner.ready()).isFalse();
+            server.accept().close();
+            var answer = storageWorkers.submit(runner::ready);
+            try (var connected = server.accept()) {
+                assertThat(new DataInputStream(Channels.newInputStream(connected)).readLong()).isZero();
+                Channels.newOutputStream(connected).write('R');
+            }
+            assertThat(answer.get(3, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(20)
+    void sendOnlyVerifiedSourceAndArgumentsAndRecheckTheLeaseBeforeLaunch(@TempDir Path temp) throws Exception {
+        http.perform(upload("report.py", UUID.randomUUID().toString(), "print(42)")
+                .header("X-Admin-Token", "program-test")).andExpect(status().isOk());
+        var socket = UnixDomainSocketAddress.of(temp.resolve("runner.sock"));
+        var runner = new ProgramRunner(programs, json, socket.getPath().toString());
+        assertThat(runner.ready()).isFalse();
+        var snapshot = new JobExecution(7, "日报", java.time.Instant.EPOCH, 9007199254740993L,
+                "[\"中文 参数\", \"\"]");
+        long until = System.currentTimeMillis() + 30_000;
+        try (var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+            server.bind(socket);
+            var work = storageWorkers.submit(() -> runner.run(snapshot, () -> until, () -> until + 1));
+            try (var connected = server.accept()) {
+                var in = new DataInputStream(Channels.newInputStream(connected));
+                assertThat(in.readLong()).isEqualTo(until);
+                var meta = json.readTree(in.readNBytes(in.readInt()));
+                assertThat(meta.size()).isEqualTo(3);
+                assertThat(meta.get("arguments")).isEqualTo(json.readTree(snapshot.programArguments()));
+                assertThat(meta.get("name").asString()).isEqualTo("report.py");
+                assertThat(in.readNBytes(meta.get("size").asInt())).isEqualTo("print(42)".getBytes(StandardCharsets.UTF_8));
+                var out = Channels.newOutputStream(connected);
+                out.write('G');
+                assertThat(in.readLong()).isEqualTo(until + 1);
+                out.write("!{\"exitCode\":23,\"startedAt\":10,\"endedAt\":12}".getBytes(StandardCharsets.UTF_8));
+            }
+            assertThat(work.get(5, TimeUnit.SECONDS).exitCode()).isEqualTo(23);
+        }
     }
 
     @Test

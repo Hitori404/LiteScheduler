@@ -1,6 +1,8 @@
 package com.xq.admin;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonRawValue;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,10 +31,16 @@ class QueryApi {
              WHERE (:included OR b.batch_id IS NULL) AND (:batch IS NULL OR b.batch_id = :batch)
                AND (:job IS NULL OR j.job_id = :job) AND (:enabled IS NULL OR j.enabled = :enabled)
                AND (:keyword IS NULL OR LOCATE(:keyword, j.job_name) > 0)
+               AND (:resource IS NULL OR j.resource_id = :resource)
             """;
 
     record Job(long jobId, String jobName, String cronExpression, boolean enabled,
-               @JsonFormat(pattern = SECONDS) LocalDateTime nextFireTime, long version, int shardId, String batchId) {}
+               @JsonFormat(pattern = SECONDS) LocalDateTime nextFireTime, long version, int shardId, String batchId,
+               String resourceId, @JsonProperty("arguments") @JsonRawValue String programArguments,
+               Integer timeoutSeconds, int maxAttempts) {
+        @JsonProperty
+        public String executionMode() { return resourceId == null ? "SIMULATED" : "PYTHON"; }
+    }
 
     record Page<T>(List<T> items, long total, int page, int size) {}
 
@@ -43,21 +51,25 @@ class QueryApi {
     Page<Program> resources(@RequestParam(required = false) Long resourceId,
                             @RequestParam(required = false) String fileName,
                             @RequestParam(required = false) UUID requestId,
+                            @RequestParam(defaultValue = "false") boolean readyOnly,
                             @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         Map<String, Object> params = new HashMap<>();
         params.put("id", positive(resourceId));
         params.put("name", fileName);
         params.put("request", requestId == null ? null : requestId.toString());
+        params.put("all", !readyOnly);
         return page("SELECT resource_id, file_name, entry_point, size_bytes, status, failure_reason, created_at ", """
                 FROM program_resource
                 WHERE (:id IS NULL OR resource_id = :id)
                   AND (:name IS NULL OR LOCATE(:name, file_name) > 0)
                   AND (:request IS NULL OR request_id = :request)
+                  AND (:all OR status = 'READY')
                 """, " ORDER BY resource_id DESC", params, page, size, Program.class);
     }
 
     @GetMapping("/jobs")
     Page<Job> jobs(@RequestParam(required = false) Long jobId,
+                   @RequestParam(required = false) Long resourceId,
                    @RequestParam(required = false) String keyword,
                    @RequestParam(required = false) Boolean enabled,
                    @RequestParam(defaultValue = "false") boolean includeBenchmarks,
@@ -65,6 +77,7 @@ class QueryApi {
                    @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         var params = filters(includeBenchmarks, batchId);
         params.put("job", positive(jobId));
+        params.put("resource", positive(resourceId));
         params.put("keyword", keyword);
         params.put("enabled", enabled);
         return page("SELECT j.*, b.batch_id ", JOBS, " ORDER BY j.job_id", params, page, size, Job.class);
@@ -73,6 +86,8 @@ class QueryApi {
     private static final String EXECUTION_FIELDS = """
             SELECT e.execution_id, e.job_id, e.job_name, e.scheduled_time, e.status,
                    e.current_attempt, e.next_retry_time, b.batch_id,
+                   COALESCE(e.scheduled_time, e.created_at) AS triggered_at,
+                   e.resource_id, e.program_arguments, e.timeout_seconds, e.max_attempts,
                    (SELECT a.error_message FROM job_attempt a
                      WHERE a.execution_id = e.execution_id AND a.result = 'FAILED'
                      ORDER BY a.attempt_no DESC LIMIT 1) AS last_error
@@ -80,8 +95,8 @@ class QueryApi {
     private static final String EXECUTIONS = """
              FROM job_execution e LEFT JOIN benchmark_job b ON b.job_id = e.job_id
              WHERE (:included OR b.batch_id IS NULL) AND (:batch IS NULL OR b.batch_id = :batch)
-               AND (:start IS NULL OR e.scheduled_time >= :start)
-               AND (:end IS NULL OR e.scheduled_time < :end)
+               AND (:start IS NULL OR COALESCE(e.scheduled_time, e.created_at) >= :start)
+               AND (:end IS NULL OR COALESCE(e.scheduled_time, e.created_at) < :end)
             """;
     private static final String EXECUTION_FILTER = EXECUTIONS + """
                AND (:job IS NULL OR e.job_id = :job) AND (:execution IS NULL OR e.execution_id = :execution)
@@ -89,13 +104,22 @@ class QueryApi {
                AND (:executor IS NULL OR EXISTS (
                    SELECT 1 FROM job_attempt a WHERE a.execution_id = e.execution_id AND a.executor_id = :executor))
             """;
-    private static final String RECENT = " ORDER BY e.scheduled_time DESC, e.execution_id DESC";
+    private static final String RECENT = " ORDER BY triggered_at DESC, e.execution_id DESC";
 
     record Execution(long executionId, long jobId, String jobName,
                      @JsonFormat(pattern = SECONDS) LocalDateTime scheduledTime,
                      String status, int currentAttempt,
                      @JsonFormat(pattern = MICROS) LocalDateTime nextRetryTime,
-                     String batchId, String lastError) {}
+                     String batchId, String lastError,
+                     @JsonFormat(pattern = MICROS) LocalDateTime triggeredAt,
+                     String resourceId, @JsonProperty("arguments") @JsonRawValue String programArguments,
+                     Integer timeoutSeconds, int maxAttempts) {
+        @JsonProperty
+        public String executionMode() { return resourceId == null ? "SIMULATED" : "PYTHON"; }
+
+        @JsonProperty
+        public String triggerType() { return scheduledTime == null ? "MANUAL" : "SCHEDULED"; }
+    }
 
     @GetMapping("/executions")
     Page<Execution> executions(@RequestParam(required = false) Long jobId,
@@ -117,7 +141,19 @@ class QueryApi {
 
     record Attempt(int attemptNo, @JsonFormat(pattern = MICROS) LocalDateTime claimedAt,
                    @JsonFormat(pattern = MICROS) LocalDateTime finishedAt,
-                   String result, String errorMessage, String executorId, Long messageId) {}
+                   String result, String errorMessage, String executorId, Long messageId, String nodeId, Integer exitCode,
+                   @JsonFormat(pattern = MICROS) LocalDateTime startedAt,
+                   @JsonFormat(pattern = MICROS) LocalDateTime endedAt) {
+        @JsonProperty
+        public Long attemptDurationMillis() {
+            return finishedAt == null ? null : Duration.between(claimedAt, finishedAt).toMillis();
+        }
+
+        @JsonProperty
+        public Long durationMillis() {
+            return startedAt == null || endedAt == null ? null : Duration.between(startedAt, endedAt).toMillis();
+        }
+    }
 
     record Detail(@JsonUnwrapped Execution execution, List<Attempt> attempts, String source) {}
 
@@ -130,7 +166,7 @@ class QueryApi {
                 .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "执行不存在或明细已清理"));
         var attempts = jdbc.sql("""
                 SELECT a.attempt_no, a.claimed_at, a.finished_at, a.result, a.error_message, a.executor_id,
-                       o.message_id
+                       o.message_id, a.node_id, a.exit_code, a.started_at, a.ended_at
                 FROM job_attempt a LEFT JOIN job_outbox o ON o.execution_id = a.execution_id AND o.attempt_no = a.attempt_no
                 WHERE a.execution_id = ? ORDER BY a.attempt_no
                 """).param(id).query(Attempt.class).list();
@@ -225,7 +261,8 @@ class QueryApi {
         }
         Map<String, Long> totals = zeroCounts();
         jdbc.sql("""
-                SELECT FLOOR(TIMESTAMPDIFF(SECOND, CAST(:start AS DATETIME(6)), e.scheduled_time) / :width) AS slot,
+                SELECT FLOOR(TIMESTAMPDIFF(SECOND, CAST(:start AS DATETIME(6)),
+                       COALESCE(e.scheduled_time, e.created_at)) / :width) AS slot,
                        e.status, COUNT(*) AS amount
                 """ + EXECUTIONS + " GROUP BY slot, e.status").params(params).query((rs, row) -> {
             String status = rs.getString("status");

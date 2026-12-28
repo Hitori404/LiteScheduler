@@ -1,6 +1,8 @@
 package com.xq.litescheduler.api;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonRawValue;
 
 import java.time.LocalDateTime;
 
@@ -8,5 +10,17 @@ import java.time.LocalDateTime;
 public record ExecutionView(long executionId, long jobId, String jobName,
                             @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm:ss'Z'") LocalDateTime scheduledTime,
                             String status, int currentAttempt,
-                            @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'") LocalDateTime nextRetryTime) {
+                            @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'") LocalDateTime nextRetryTime,
+                            @JsonFormat(pattern = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'") LocalDateTime triggeredAt,
+                            String resourceId, @JsonProperty("arguments") @JsonRawValue String programArguments,
+                            Integer timeoutSeconds, int maxAttempts) {
+    @JsonProperty
+    public String triggerType() {
+        return scheduledTime == null ? "MANUAL" : "SCHEDULED";
+    }
+
+    @JsonProperty
+    public String executionMode() {
+        return resourceId == null ? "SIMULATED" : "PYTHON";
+    }
 }

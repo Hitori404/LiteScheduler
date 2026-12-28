@@ -16,8 +16,9 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import java.io.OutputStream;
+import java.io.IOException;
 import java.net.URI;
-import java.security.DigestInputStream;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.HexFormat;
 
@@ -68,6 +69,24 @@ class ProgramStorage {
     }
 
     private Verification verify(String bucket, String key, ScriptUpload script) {
+        return read(bucket, key, script, OutputStream.nullOutputStream());
+    }
+
+    /** 校验和取件使用同一次有界读取，不额外信任对象长度或用户给出的对象位置。 */
+    void download(String bucket, String key, ScriptUpload script) throws IOException {
+        try (var output = Files.newOutputStream(script.path())) {
+            switch (read(bucket, key, script, output)) {
+                case MATCH -> { }
+                case MISSING -> throw new IllegalArgumentException("程序文件缺失");
+                case MISMATCH -> throw new IllegalArgumentException("程序文件大小或 SHA-256 校验不符");
+                case UNAVAILABLE -> throw new IllegalStateException("程序文件暂时无法读取");
+            }
+        } catch (SdkException e) {
+            throw new IllegalStateException("程序文件暂时无法读取");
+        }
+    }
+
+    private Verification read(String bucket, String key, ScriptUpload script, OutputStream output) {
         var request = GetObjectRequest.builder().bucket(bucket).key(key).build();
         try {
             return client.getObject(request, (response, body) -> {
@@ -75,7 +94,15 @@ class ProgramStorage {
                     return Verification.MISMATCH;
                 }
                 var digest = ScriptUpload.digest();
-                long size = new DigestInputStream(body, digest).transferTo(OutputStream.nullOutputStream());
+                long size = 0;
+                byte[] buffer = new byte[64 * 1024];
+                for (int n; (n = body.read(buffer)) != -1;) {
+                    if (n > script.sizeBytes() - size) return Verification.MISMATCH;
+                    if (Thread.currentThread().isInterrupted()) throw new IOException("取件已中断");
+                    digest.update(buffer, 0, n);
+                    output.write(buffer, 0, n);
+                    size += n;
+                }
                 return size == script.sizeBytes() && HexFormat.of().formatHex(digest.digest()).equals(script.sha256())
                         ? Verification.MATCH : Verification.MISMATCH;
             });

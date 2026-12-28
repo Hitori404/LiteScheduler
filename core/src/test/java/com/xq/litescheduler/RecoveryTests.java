@@ -8,6 +8,7 @@ import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardLease;
 import com.xq.litescheduler.executor.ExecutionMessage;
 import com.xq.litescheduler.executor.ExecutionTransaction;
+import com.xq.litescheduler.executor.ProgramResult;
 import com.xq.litescheduler.leader.ClusterCoordinator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -81,6 +82,29 @@ class RecoveryTests {
                 """).query(Integer.class).single()).isOne();
     }
 
+    /** 单次程序的租约到期后直接失败，扫描和迟到的成功都不能重新打开它。 */
+    @Test
+    void expiredProgramUsesItsOriginalAttemptLimit() {
+        jdbcClient.sql("""
+                UPDATE job_execution SET resource_id=9, program_arguments=JSON_ARRAY('日报'),
+                    timeout_seconds=5, max_attempts=1 WHERE execution_id=42
+                """).update();
+        executor.Claim(message, UUID.randomUUID(), () -> true).orElseThrow();
+        jdbcClient.sql("UPDATE job_attempt SET lease_until=UTC_TIMESTAMP(6) WHERE execution_id=42").update();
+        controller.Recover();
+        controller.Recover();
+        assertThat(executor.finishProgram(message, new ProgramResult(0, 1, 2))).isFalse();
+        assertThat(Status()).isEqualTo("FAILED");
+        assertThat(executionApi.Get(42).attempts()).singleElement().satisfies(a -> {
+            assertThat(a.errorMessage()).contains("超时");
+            assertThat(a.exitCode()).isNull();
+            assertThat(a.attemptDurationMillis()).isNotNegative();
+            assertThat(a.durationMillis()).isNull();
+        });
+        assertThat(jdbcClient.sql("SELECT COUNT(*) FROM job_outbox WHERE execution_id=42")
+                .query(Long.class).single()).isOne();
+    }
+
     /** 业务失败后到期再发新消息，第三次超时直接失败，不能继续生成第四条消息。 */
     @Test
     void RetryTheSameExecutionAtMostTwice() {
@@ -144,7 +168,7 @@ class RecoveryTests {
         RecoveryCandidate candidate = new RecoveryCandidate(42, 1, executionApi.Get(42).execution().nextRetryTime());
         jdbcClient.sql("UPDATE scheduler_shard SET epoch = epoch + 1 WHERE shard_id = 3").update();
         assertThat(recovery.Retry(stale, candidate)).isFalse();
-        assertThat(executionApi.Cancel(42).status()).isEqualTo("CANCELLED");
+        assertThat(executionApi.Cancel(42, null).status()).isEqualTo("CANCELLED");
         assertThat(recovery.Retry(leases.Owned().get(3), candidate)).isFalse();
         assertThat(executor.Claim(message, UUID.randomUUID())).isEmpty();
         assertThat(executionApi.Get(42).attempts()).hasSize(1);
@@ -155,7 +179,7 @@ class RecoveryTests {
     /** 取消排队执行后，即使原消息被重新投递也不得启动业务。 */
     @Test
     void CancelBeforeClaimPreservesTheOriginalMessage() {
-        assertThat(executionApi.Cancel(42).status()).isEqualTo("CANCELLED");
+        assertThat(executionApi.Cancel(42, null).status()).isEqualTo("CANCELLED");
         assertThat(executor.Claim(message, UUID.randomUUID())).isEmpty();
         assertThat(executionApi.Get(42).attempts()).isEmpty();
     }

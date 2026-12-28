@@ -8,6 +8,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Optional;
@@ -33,6 +35,31 @@ public class ProgramRegistry {
 
     private record Registration(String fileName, long sizeBytes, String sha256, String bucket, String objectKey,
                                 long verificationVersion) {}
+
+    private record Source(String requestId, String fileName, String entryPoint, long sizeBytes, String sha256,
+                          String bucket, String objectKey) {}
+
+    public ScriptUpload fetch(long resourceId) throws IOException {
+        var source = jdbc.sql("""
+                SELECT request_id, file_name, entry_point, size_bytes, sha256, bucket, object_key
+                FROM program_resource WHERE resource_id = ? AND status = 'READY'
+                """).param(resourceId).query(Source.class).optional()
+                .orElseThrow(() -> new IllegalArgumentException("程序资源不存在或不可用"));
+        String name = source.entryPoint();
+        if (!bucket.equals(source.bucket()) || !source.fileName().equals(name)
+                || !ScriptUpload.validName(name) || source.sizeBytes() < 1) {
+            throw new IllegalArgumentException("程序入口或登记信息无效");
+        }
+        var script = new ScriptUpload(source.requestId(), name, Files.createTempFile("lite-run-", ".py"),
+                source.sizeBytes(), source.sha256());
+        try {
+            storage.download(bucket, source.objectKey(), script);
+            return script;
+        } catch (IOException | RuntimeException e) {
+            script.close();
+            throw e;
+        }
+    }
 
     public Resource register(ScriptUpload script) {
         var registration = find(script.requestId()).orElseGet(() -> reserve(script));

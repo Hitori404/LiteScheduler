@@ -1,5 +1,7 @@
 package com.xq.litescheduler.executor;
 
+import com.xq.litescheduler.leader.ClusterLeases;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -15,15 +17,16 @@ import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BooleanSupplier;
 
 /** 在 MySQL 短事务中领取执行尝试，实例重启时重新生成执行器编号。 */
 @Component
 public class ExecutionTransaction {
 
-    public static final int maxAttempts = 3;
-
     private final JdbcClient jdbcClient;
     private final String executorId = UUID.randomUUID().toString();
+    @Autowired(required = false)
+    private ClusterLeases cluster;
     private final int leaseSeconds;
     private final int maxRunSeconds;
     private final int retryBaseSeconds;
@@ -57,7 +60,9 @@ public class ExecutionTransaction {
     public void CheckSchema() {
         jdbcClient.sql("""
                 SELECT e.execution_id, e.job_id, e.job_name, e.scheduled_time, e.status, e.current_attempt,
-                       e.shard_id, e.next_retry_time, a.execution_id, a.attempt_no, a.shard_id, a.executor_id,
+                       e.shard_id, e.next_retry_time, e.resource_id, e.program_arguments, e.program_claim,
+                       e.max_attempts, e.timeout_seconds, a.execution_id, a.attempt_no, a.shard_id, a.executor_id,
+                       a.node_id, a.exit_code, a.started_at, a.ended_at,
                        a.delivery_token, a.claimed_at, a.lease_until, a.max_run_until, a.finished_at, a.result, a.error_message,
                        o.message_id, o.execution_id, o.attempt_no
                 FROM job_execution e, job_attempt a, job_outbox o LIMIT 0
@@ -73,18 +78,32 @@ public class ExecutionTransaction {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<JobExecution> Claim(ExecutionMessage message, UUID deliveryToken) {
-        boolean matches = jdbcClient.sql("""
-                SELECT EXISTS (SELECT 1 FROM job_outbox
-                               WHERE message_id = ? AND execution_id = ? AND attempt_no = ?)
-                """).params(message.messageId(), message.executionId(), message.attemptNo())
-                .query(Boolean.class).single();
-        if (!matches) {
-            throw new InvalidExecutionMessageException("三个编号与 job_outbox 不匹配");
+        return Claim(message, deliveryToken, () -> false);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Optional<JobExecution> Claim(ExecutionMessage message, UUID deliveryToken, BooleanSupplier programReady) {
+        boolean program = jdbcClient.sql("""
+                SELECT e.resource_id IS NOT NULL FROM job_outbox o JOIN job_execution e USING (execution_id)
+                WHERE o.message_id = ? AND o.execution_id = ? AND o.attempt_no = ?
+                """).params(message.messageId(), message.executionId(), message.attemptNo()).query(Boolean.class)
+                .optional().orElseThrow(() -> new InvalidExecutionMessageException("三个编号与 job_outbox 不匹配"));
+        if (program && !programReady.getAsBoolean()) {
+            // 重新交回原待发消息，避免持续 nack 触发队列投递上限。迟到的确认不能覆盖这次延期。
+            jdbcClient.sql("""
+                    UPDATE job_outbox o JOIN job_execution e USING (execution_id)
+                    SET o.status = 'PENDING', o.next_send_at = UTC_TIMESTAMP(6) + INTERVAL 1 SECOND,
+                        o.lease_until = NULL, o.claim_token = NULL, o.sent_at = NULL
+                    WHERE o.message_id = ? AND e.status = 'WAITING' AND e.current_attempt = o.attempt_no
+                      AND o.status IN ('SENT', 'CLAIMED')
+                    """).param(message.messageId()).update();
+            return Optional.empty();
         }
         // 竞争未命中后锁定并重读已提交状态，仍在等待本次尝试时重新领取。
         while (true) {
             int updated = jdbcClient.sql("""
-                    UPDATE job_execution SET status = 'RUNNING'
+                    UPDATE job_execution SET status = 'RUNNING',
+                        program_claim = IF(resource_id IS NULL, 0, current_attempt)
                     WHERE execution_id = ? AND status = 'WAITING' AND current_attempt = ?
                     """).params(message.executionId(), message.attemptNo()).update();
             if (updated == 1) {
@@ -112,27 +131,30 @@ public class ExecutionTransaction {
             }
         }
         jdbcClient.sql("""
-                INSERT INTO job_attempt (execution_id, attempt_no, shard_id, executor_id, delivery_token,
+                INSERT INTO job_attempt (execution_id, attempt_no, shard_id, node_id, executor_id, delivery_token,
                                          claimed_at, lease_until, max_run_until)
-                SELECT execution_id, current_attempt, shard_id, ?, ?, UTC_TIMESTAMP(6),
-                       UTC_TIMESTAMP(6) + INTERVAL ? SECOND, UTC_TIMESTAMP(6) + INTERVAL ? SECOND
+                SELECT execution_id, current_attempt, shard_id, ?, ?, ?, UTC_TIMESTAMP(6),
+                       TIMESTAMPADD(SECOND, LEAST(?, COALESCE(timeout_seconds, ?)), UTC_TIMESTAMP(6)),
+                       TIMESTAMPADD(SECOND, COALESCE(timeout_seconds, ?), UTC_TIMESTAMP(6))
                 FROM job_execution WHERE execution_id = ?
-                """).params(executorId, deliveryToken.toString(), Math.min(leaseSeconds, maxRunSeconds), maxRunSeconds,
-                        message.executionId()).update();
+                """).params(cluster == null ? null : cluster.NodeId(), executorId, deliveryToken.toString(),
+                leaseSeconds, maxRunSeconds, maxRunSeconds, message.executionId()).update();
         return Optional.of(ReadSnapshot(message.executionId()));
     }
 
     /** 按执行编号读取调度时的快照，返回原任务和原计划时间。 */
     private JobExecution ReadSnapshot(long executionId) {
         return jdbcClient.sql("""
-                SELECT job_id, job_name, scheduled_time FROM job_execution WHERE execution_id = ?
+                SELECT job_id, job_name, COALESCE(scheduled_time,created_at) AS scheduled_time,
+                       resource_id, program_arguments FROM job_execution WHERE execution_id = ?
                 """).param(executionId).query(new RowMapper<JobExecution>() {
             /** 将结果集当前行的 UTC 计划时间还原为执行快照，行号由 JDBC 提供。 */
             @Override
             public JobExecution mapRow(ResultSet resultSet, int rowNumber) throws SQLException {
                 LocalDateTime scheduledTime = resultSet.getObject("scheduled_time", LocalDateTime.class);
                 return new JobExecution(resultSet.getLong("job_id"), resultSet.getString("job_name"),
-                        scheduledTime.toInstant(ZoneOffset.UTC));
+                        scheduledTime.toInstant(ZoneOffset.UTC), resultSet.getObject("resource_id", Long.class),
+                        resultSet.getString("program_arguments"));
             }
         }).single();
     }
@@ -148,13 +170,16 @@ public class ExecutionTransaction {
      * 按执行、尝试的顺序锁定当前记录。等到两把锁都拿到后，再用下一条语句的数据库时间判断租约。
      *
      * @param message 本轮消息
+     * @param program 回写进程结果时为 true，模拟成功时为 false，续租或无进程结果的失败传 null
      * @return 本实例仍持有未结束的当前尝试时返回 true，尚未检查到期时间
      */
-    private boolean LockCurrentAttempt(ExecutionMessage message) {
+    private boolean LockCurrentAttempt(ExecutionMessage message, Boolean program) {
         boolean running = jdbcClient.sql("""
                 SELECT status = 'RUNNING' AND current_attempt = ?
+                       AND (? IS NULL OR (resource_id IS NOT NULL) = ?)
                 FROM job_execution WHERE execution_id = ? FOR UPDATE
-                """).params(message.attemptNo(), message.executionId()).query(Boolean.class).optional().orElse(false);
+                """).params(message.attemptNo(), program, program, message.executionId())
+                .query(Boolean.class).optional().orElse(false);
         if (!running) {
             return false;
         }
@@ -194,7 +219,7 @@ public class ExecutionTransaction {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Renew(ExecutionMessage message) {
-        if (!LockCurrentAttempt(message)) {
+        if (!LockCurrentAttempt(message, null)) {
             return false;
         }
         int updated = jdbcClient.sql("""
@@ -216,27 +241,37 @@ public class ExecutionTransaction {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean Finish(ExecutionMessage message, Throwable failure) {
-        if (!LockCurrentAttempt(message)) {
+        if (!LockCurrentAttempt(message, failure == null ? Boolean.FALSE : null)) {
             return false;
         }
-        return Complete(message.executionId(), message.attemptNo(), failure, false);
+        return Complete(message.executionId(), message.attemptNo(), failure, false, null);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public boolean finishProgram(ExecutionMessage message, ProgramResult result) {
+        if (!LockCurrentAttempt(message, true)) return false;
+        Throwable failure = result.exitCode() == 0 ? null :
+                new IllegalStateException("Python 程序退出码 " + result.exitCode());
+        return Complete(message.executionId(), message.attemptNo(), failure, false, result);
     }
 
     /** 输入已锁定的执行编号 executionId 和当前尝试号 attemptNo，超时结果落库才返回 true。 */
     @Transactional(propagation = Propagation.MANDATORY)
     public boolean Timeout(long executionId, int attemptNo) {
-        return Complete(executionId, attemptNo, new IllegalStateException("执行租约超时"), true);
+        return Complete(executionId, attemptNo, new IllegalStateException("执行租约超时"), true, null);
     }
 
     /** 按执行编号、尝试号、失败原因和超时标记结束已锁定的尝试，返回是否成功写回。 */
-    private boolean Complete(long executionId, int attemptNo, Throwable failure, boolean timedOut) {
+    private boolean Complete(long executionId, int attemptNo, Throwable failure, boolean timedOut, ProgramResult process) {
         String attemptResult = "SUCCESS";
         String executionStatus = "SUCCESS";
         Long retryDelayMicros = null;
         String error = null;
         if (failure != null) {
             attemptResult = "FAILED";
-            error = failure.toString();
+            error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();
+            int maxAttempts = jdbcClient.sql("SELECT max_attempts FROM job_execution WHERE execution_id = ?")
+                    .param(executionId).query(Integer.class).single();
             if (failure instanceof IllegalArgumentException || attemptNo >= maxAttempts) {
                 executionStatus = "FAILED";
             } else {
@@ -250,9 +285,12 @@ public class ExecutionTransaction {
             leaseCondition = "lease_until <= UTC_TIMESTAMP(6)";
         }
         int finished = jdbcClient.sql("""
-                UPDATE job_attempt SET finished_at = UTC_TIMESTAMP(6), result = ?, error_message = LEFT(?, 512)
+                UPDATE job_attempt SET finished_at = UTC_TIMESTAMP(6), result = ?, error_message = LEFT(?, 512),
+                    exit_code = ?, started_at = ?, ended_at = ?
                 WHERE execution_id = ? AND attempt_no = ? AND finished_at IS NULL AND
-                """ + leaseCondition).params(attemptResult, error, executionId, attemptNo).update();
+                """ + leaseCondition).params(attemptResult, error, process == null ? null : process.exitCode(),
+                process == null ? null : ProgramResult.time(process.startedAt()),
+                process == null ? null : ProgramResult.time(process.endedAt()), executionId, attemptNo).update();
         if (finished == 0) {
             return false;
         }

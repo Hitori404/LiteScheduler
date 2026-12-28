@@ -31,7 +31,7 @@ class SchedulerApi {
     @PostMapping("/api/scheduler/jobs")
     @ResponseStatus(HttpStatus.CREATED)
     JsonNode create(@RequestBody JsonNode request) {
-        return gateway.send("POST", "/jobs", request, false);
+        return gateway.call("POST", "/jobs", request);
     }
 
     @GetMapping("/api/scheduler/jobs")
@@ -48,12 +48,17 @@ class SchedulerApi {
 
     @PutMapping("/api/scheduler/jobs/{id}")
     JsonNode update(@PathVariable long id, @RequestBody JsonNode request) {
-        return gateway.send("PUT", "/jobs/" + id, request, false);
+        return gateway.call("PUT", "/jobs/" + id, request);
     }
 
     @PostMapping("/api/scheduler/jobs/{id}/{action:pause|resume}")
     JsonNode toggle(@PathVariable long id, @PathVariable String action, @RequestBody JsonNode request) {
-        return gateway.send("POST", "/jobs/" + id + "/" + action, request, false);
+        return gateway.call("POST", "/jobs/" + id + "/" + action, request);
+    }
+
+    @PostMapping("/api/scheduler/jobs/{id}/run-now")
+    JsonNode runNow(@PathVariable long id, @RequestBody JsonNode request) {
+        return gateway.call("POST", "/jobs/" + id + "/run-now", request);
     }
 
     @GetMapping("/api/scheduler/jobs/{id}/executions")
@@ -70,6 +75,6 @@ class SchedulerApi {
 
     @PostMapping("/api/scheduler/executions/{id}/cancel")
     JsonNode cancel(@PathVariable long id) {
-        return gateway.send("POST", "/executions/" + id + "/cancel", null, false);
+        return gateway.call("POST", "/executions/" + id + "/cancel", null);
     }
 }

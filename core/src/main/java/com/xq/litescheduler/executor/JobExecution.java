@@ -7,7 +7,12 @@ import java.time.Instant;
  *
  * @param jobId 任务编号
  * @param jobName 任务名称
- * @param scheduledTime 本次任务原定的触发时间，按 UTC 记录，精确到秒
+ * @param scheduledTime 定时任务的原定触发时间或手动任务的受理时间，按 UTC 记录
+ * @param resourceId 程序资源编号，模拟执行为空
+ * @param programArguments 触发时固定的有序字符串数组
  */
-public record JobExecution(long jobId, String jobName, Instant scheduledTime) {
+public record JobExecution(long jobId, String jobName, Instant scheduledTime, Long resourceId, String programArguments) {
+    public JobExecution(long jobId, String jobName, Instant scheduledTime) {
+        this(jobId, jobName, scheduledTime, null, null);
+    }
 }

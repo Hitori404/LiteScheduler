@@ -1,6 +1,5 @@
 package com.xq.litescheduler.controller;
 
-import com.xq.litescheduler.executor.ExecutionTransaction;
 import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardLease;
 import org.slf4j.Logger;
@@ -105,13 +104,13 @@ public class RecoveryController {
         String sql = """
                 SELECT execution_id, current_attempt AS attempt_no, next_retry_time AS due_time
                 FROM job_execution WHERE shard_id = ? AND status = 'RETRY_WAIT'
-                  AND next_retry_time <= ? AND current_attempt < ?
+                  AND next_retry_time <= ? AND current_attempt < max_attempts
                 """ + activeShard;
         if (cursor != null) {
             sql += " AND (next_retry_time > ? OR (next_retry_time = ? AND execution_id > ?))";
         }
         JdbcClient.StatementSpec query = jdbcClient.sql(sql + " ORDER BY next_retry_time, execution_id LIMIT ?")
-                .params(shard.shardId(), deadline, ExecutionTransaction.maxAttempts,
+                .params(shard.shardId(), deadline,
                         shard.shardId(), shard.ownerId(), shard.epoch());
         return ReadPage(query, cursor);
     }

@@ -7,6 +7,7 @@ import com.xq.litescheduler.messaging.AttemptOutbox;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
@@ -68,19 +69,34 @@ public class JobClaimTransaction {
             return Optional.empty();
         }
 
+        enqueue(jobDefinition.jobId(), scheduledTime, null);
+        return Optional.of(new JobExecution(jobDefinition.jobId(), jobDefinition.jobName(),
+                scheduledJob.nextFireTime()));
+    }
+
+    /** 调用者已锁定计划并核对请求编号。立即执行与首条消息在同一事务内创建。 */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public long runNow(long jobId, String requestId) {
+        return enqueue(jobId, null, requestId);
+    }
+
+    // 两种触发共用一段快照写入。只读本事务已锁定的计划，后续重试不再读取计划配置。
+    private long enqueue(long jobId, LocalDateTime scheduledTime, String requestId) {
         GeneratedKeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcClient.sql("""
-                INSERT INTO job_execution (job_id, job_name, scheduled_time, status, current_attempt, shard_id, created_at)
-                VALUES (?, ?, ?, 'WAITING', 1, ?, UTC_TIMESTAMP(6))
+                INSERT INTO job_execution (job_id, job_name, scheduled_time, manual_request_id, status,
+                        current_attempt, shard_id, created_at, resource_id, program_arguments, timeout_seconds, max_attempts)
+                SELECT job_id, job_name, ?, ?, 'WAITING', 1, shard_id, UTC_TIMESTAMP(6), resource_id,
+                       program_arguments, timeout_seconds, max_attempts
+                FROM scheduler_job WHERE job_id = ?
                 """)
-                .params(jobDefinition.jobId(), jobDefinition.jobName(), scheduledTime, shardId)
+                .params(scheduledTime, requestId, jobId)
                 .update(keyHolder);
         Number executionId = keyHolder.getKey();
         if (executionId == null) {
             throw new IllegalStateException("MySQL 未返回本次执行编号");
         }
         outbox.Enqueue(executionId.longValue(), 1);
-        return Optional.of(new JobExecution(jobDefinition.jobId(), jobDefinition.jobName(),
-                scheduledJob.nextFireTime()));
+        return executionId.longValue();
     }
 }
