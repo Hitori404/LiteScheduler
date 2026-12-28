@@ -1,5 +1,6 @@
 package com.xq.litescheduler;
 
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -16,6 +17,7 @@ class LiteSchedulerApplicationTests {
 
     /** 检查现有应用配置能否启动。无入参，无返回值。 */
     @Test
+    @DisplayName("替换真实数据源并关闭消息分发后，应用上下文可正常启动")
     void contextLoads() {
     }
 

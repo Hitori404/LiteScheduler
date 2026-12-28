@@ -2,8 +2,10 @@ package com.xq.admin;
 
 import com.sun.net.httpserver.HttpServer;
 import com.xq.admin.cluster.InstanceProbes;
+import com.xq.admin.common.exception.GlobalExceptionHandler;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -16,9 +18,13 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+/** 用本机临时 HTTP 服务验证网关的选点、请求转发和内部凭据隔离。 */
 class GatewayTests {
     private HttpServer scheduler;
     private MockMvc http;
@@ -36,10 +42,10 @@ class GatewayTests {
         });
         scheduler.start();
         int port = scheduler.getAddress().getPort();
-        var json = new ObjectMapper();
-        var gateway = new SchedulerGateway(json, "test-token", new InstanceProbes(json, List.of(port, port)));
+        ObjectMapper json = new ObjectMapper();
+        SchedulerGateway gateway = new SchedulerGateway(json, "test-token", new InstanceProbes(json, List.of(port, port)));
         http = MockMvcBuilders.standaloneSetup(new SchedulerApi(gateway))
-                .setControllerAdvice(new AdminErrors()).build();
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
 
     @AfterEach
@@ -48,6 +54,7 @@ class GatewayTests {
     }
 
     @Test
+    @DisplayName("历史查询保留游标，不开放内部路由或透传管理凭据")
     void readKeepsCursorAndDoesNotExposeInternalRoutesOrHeaders() throws Exception {
         scheduler.createContext("/jobs/7/executions", exchange -> {
             if (exchange.getRequestHeaders().containsKey("X-Admin-Token")
@@ -67,9 +74,10 @@ class GatewayTests {
     }
 
     @Test
+    @DisplayName("每次写请求重新检查就绪状态并跳过不可用实例")
     void writesSkipUnavailableCandidatesAndRecheckReadinessEveryTime() throws Exception {
         readiness.addAll(List.of(503, 200, 503, 503));
-        var created = new AtomicInteger();
+        AtomicInteger created = new AtomicInteger();
         scheduler.createContext("/jobs", exchange -> {
             created.incrementAndGet();
             byte[] data = "{\"jobId\":7}".getBytes();
@@ -86,6 +94,7 @@ class GatewayTests {
     }
 
     @Test
+    @DisplayName("写请求发送后连接中断，网关不自动重发")
     void writesAreNeverReplayedAfterConnectionLoss() throws Exception {
         AtomicInteger created = new AtomicInteger();
         scheduler.createContext("/jobs", exchange -> {
@@ -99,6 +108,7 @@ class GatewayTests {
     }
 
     @Test
+    @DisplayName("立即重试只使用服务端凭据，返回冲突原因且不泄露凭据")
     void retryKeepsInternalCredentialsAndConflictDetailOnOneHop() throws Exception {
         scheduler.createContext("/executions/42/retry-now", exchange -> {
             if (!"test-token".equals(exchange.getRequestHeaders().getFirst("X-Admin-Token"))

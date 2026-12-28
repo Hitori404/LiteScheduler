@@ -32,8 +32,7 @@ public class RabbitMessageSender {
     private final ObjectMapper objectMapper;
     private final String queueName;
     private final int confirmTimeoutMillis;
-    @Autowired(required = false)
-    private BenchmarkDelivery benchmarkDelivery;
+    private final BenchmarkDelivery benchmarkDelivery;
 
     /**
      * 设置 RabbitMQ 连接、序列化方式和等待上限。
@@ -46,6 +45,16 @@ public class RabbitMessageSender {
     public RabbitMessageSender(RabbitTemplate rabbitTemplate, ObjectMapper objectMapper,
                                @Value("${litescheduler.dispatch.queue}") String queueName,
                                @Value("${litescheduler.dispatch.confirm-timeout-ms}") int confirmTimeoutMillis) {
+        this(rabbitTemplate, objectMapper, queueName, confirmTimeoutMillis, Optional.empty());
+    }
+
+    /** 在启用批次跟踪的部署中，发布前额外记录本次投递凭证。 */
+    @Autowired
+    public RabbitMessageSender(RabbitTemplate rabbitTemplate, ObjectMapper objectMapper,
+                               @Value("${litescheduler.dispatch.queue}") String queueName,
+                               @Value("${litescheduler.dispatch.confirm-timeout-ms}") int confirmTimeoutMillis,
+                               Optional<BenchmarkDelivery> benchmarkDelivery) {
+        this.benchmarkDelivery = benchmarkDelivery.orElse(null);
         this.rabbitTemplate = rabbitTemplate;
         this.objectMapper = objectMapper;
         this.queueName = queueName;
@@ -53,7 +62,7 @@ public class RabbitMessageSender {
     }
 
     /** 确保发送端能同时观察确认和退回，避免误判发布成功。无入参，无返回值。 */
-    public void CheckConfiguration() {
+    public void checkConfiguration() {
         if (queueName.isBlank() || confirmTimeoutMillis <= 0) {
             throw new IllegalArgumentException("消息队列名不能为空，confirm-timeout-ms 必须大于 0");
         }
@@ -70,8 +79,8 @@ public class RabbitMessageSender {
      *
      * @return 持久化的 Quorum Queue 定义
      */
-    @Bean
-    public Queue ExecutionQueue() {
+    @Bean("ExecutionQueue")
+    public Queue executionQueue() {
         return QueueBuilder.durable(queueName).quorum().build();
     }
 
@@ -82,7 +91,7 @@ public class RabbitMessageSender {
      * @return 路由且确认成功时返回空结果，否则返回本次失败原因
      * @throws InterruptedException 停机等原因中断等待，保留租约供后续接管
      */
-    public Optional<PublishFailure> Publish(ClaimedMessage message) throws InterruptedException {
+    public Optional<PublishFailure> publish(ClaimedMessage message) throws InterruptedException {
         byte[] body = objectMapper.writeValueAsBytes(Map.of("messageId", message.messageId(),
                 "executionId", message.executionId(), "attemptNo", message.attemptNo()));
         Message outgoing = MessageBuilder.withBody(body)

@@ -2,8 +2,9 @@ package com.xq.litescheduler.executor;
 
 import com.rabbitmq.client.Channel;
 import com.xq.litescheduler.messaging.BenchmarkDelivery;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.xq.litescheduler.common.TraceContext;
+import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.amqp.core.AcknowledgeMode;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.Queue;
@@ -35,17 +36,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /** 接收共享队列的执行消息，按数据库处理结果手动确认本次投递。 */
+@Slf4j
 @Component
 @ConditionalOnExpression("${litescheduler.executor.enabled:${litescheduler.dispatch.enabled:true}}")
 public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
 
-    private static final Logger logger = LoggerFactory.getLogger(RabbitExecutionConsumer.class);
     private final ObjectReader reader;
     private final ExecutionTransaction transaction;
-    @Autowired(required = false)
-    private BenchmarkEvents benchmarkEvents;
-    @Autowired(required = false)
-    private BenchmarkDelivery benchmarkDelivery;
+    private final BenchmarkEvents benchmarkEvents;
+    private final BenchmarkDelivery benchmarkDelivery;
 
     /**
      * 设置消息解析和执行事务。
@@ -54,6 +53,16 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param transaction 提交领取、续租及结果的事务组件
      */
     public RabbitExecutionConsumer(ObjectMapper objectMapper, ExecutionTransaction transaction) {
+        this(objectMapper, transaction, Optional.empty(), Optional.empty());
+    }
+
+    /** 仅在启用压测时接入事件采样与投递确认，普通消息保持原消费流程。 */
+    @Autowired
+    public RabbitExecutionConsumer(ObjectMapper objectMapper, ExecutionTransaction transaction,
+                                   Optional<BenchmarkEvents> benchmarkEvents,
+                                   Optional<BenchmarkDelivery> benchmarkDelivery) {
+        this.benchmarkEvents = benchmarkEvents.orElse(null);
+        this.benchmarkDelivery = benchmarkDelivery.orElse(null);
         this.reader = objectMapper.reader().with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
                 DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         this.transaction = transaction;
@@ -67,10 +76,10 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param autoStartup 是否随应用启动监听容器
      * @return 使用手动确认的执行器监听容器
      */
-    @Bean
-    public SimpleMessageListenerContainer ExecutionContainer(ConnectionFactory connectionFactory, Queue queue,
+    @Bean("ExecutionContainer")
+    public SimpleMessageListenerContainer executionContainer(ConnectionFactory connectionFactory, Queue queue,
             @Value("${spring.rabbitmq.listener.simple.auto-startup:true}") boolean autoStartup) {
-        transaction.CheckSchema();
+        transaction.checkSchema();
         SimpleMessageListenerContainer container = new SimpleMessageListenerContainer(connectionFactory);
         container.setQueues(queue);
         container.setAcknowledgeMode(AcknowledgeMode.MANUAL);
@@ -89,23 +98,30 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      */
     @Override
     public void onMessage(Message delivery, Channel channel) throws IOException, InterruptedException {
+        try (TraceContext scope = TraceContext.open()) {
+            consume(delivery, channel);
+        }
+    }
+
+    private void consume(Message delivery, Channel channel) throws IOException, InterruptedException {
         long tag = delivery.getMessageProperties().getDeliveryTag();
         ExecutionMessage message = null;
         try {
-            message = ExecutionMessage.Parse(reader, delivery.getBody());
-            Execute(message, channel);
+            message = ExecutionMessage.parse(reader, delivery.getBody());
+            MDC.put("executionId", Long.toString(message.executionId()));
+            execute(message, channel);
             if (benchmarkEvents != null) {
-                benchmarkEvents.BeforeAck(message);
+                benchmarkEvents.beforeAck(message);
             }
             channel.basicAck(tag, false);
             if (benchmarkDelivery != null) {
                 benchmarkDelivery.afterAck(message.messageId(), delivery, channel);
             }
             if (benchmarkEvents != null) {
-                benchmarkEvents.AfterAck(message, Boolean.TRUE.equals(delivery.getMessageProperties().isRedelivered()));
+                benchmarkEvents.afterAck(message, Boolean.TRUE.equals(delivery.getMessageProperties().isRedelivered()));
             }
         } catch (InvalidExecutionMessageException exception) {
-            logger.error("拒收执行消息，deliveryTag={}，bodyId={}，消息={}，原因={}",
+            log.error("拒收执行消息，deliveryTag={}，bodyId={}，消息={}，原因={}",
                     tag, UUID.nameUUIDFromBytes(delivery.getBody()), message, exception.getMessage());
             channel.basicReject(tag, false);
         }
@@ -117,7 +133,7 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param message 本轮消息
      * @param channel 连接中断时由 RabbitMQ 重投未确认的消息
      */
-    private void Execute(ExecutionMessage message, Channel channel) throws IOException, InterruptedException {
+    private void execute(ExecutionMessage message, Channel channel) throws IOException, InterruptedException {
         UUID deliveryToken = UUID.randomUUID();
         JobExecution jobExecution = null;
         FutureTask<Void> work = null;
@@ -128,41 +144,42 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
             while (true) {
                 try {
                     if (jobExecution == null) {
-                        Optional<JobExecution> claimed = Claim(message, deliveryToken);
+                        Optional<JobExecution> claimed = claim(message, deliveryToken);
                         if (claimed.isEmpty()) {
                             return;
                         }
                         jobExecution = claimed.get();
+                        MDC.put("jobId", Long.toString(jobExecution.jobId()));
                     }
-                    if (work != null && !work.isDone() && !transaction.Renew(message)) {
+                    if (work != null && !work.isDone() && !transaction.renew(message)) {
                         work.cancel(true);
                     }
                     long checkedAt = System.nanoTime();
-                    long leaseMicros = transaction.RemainingLeaseMicros(message);
+                    long leaseMicros = transaction.remainingLeaseMicros(message);
                     if (leaseMicros == 0) {
                         return;
                     }
                     long remainingNanos = TimeUnit.MICROSECONDS.toNanos(leaseMicros) - (System.nanoTime() - checkedAt);
                     if (remainingNanos <= 0 || work != null && work.isCancelled()) {
-                        Thread.sleep(1000);
+                        TimeUnit.SECONDS.sleep(1);
                         continue;
                     }
                     if (work == null) {
-                        work = StartWork(message, jobExecution);
+                        work = startWork(message, jobExecution);
                     }
                     if (cancellation != null) {
                         cancellation.cancel(false);
                     }
-                    cancellation = CancelAtDeadline(timer, work, remainingNanos);
-                    if (WaitAndFinish(message, work)) {
+                    cancellation = cancelAtDeadline(timer, work, remainingNanos);
+                    if (waitAndFinish(message, work)) {
                         return;
                     }
                 } catch (DataAccessException | TransactionException exception) {
-                    logger.error("执行数据库状态未知，暂停消费后重查，消息={}", message, exception);
+                    log.error("执行数据库状态未知，暂停消费后重查，消息={}", message, exception);
                     if (!channel.isOpen()) {
                         throw new IOException("消费通道已断开，等待重投", exception);
                     }
-                    Thread.sleep(1000);
+                    TimeUnit.SECONDS.sleep(1);
                 }
             }
         } finally {
@@ -181,56 +198,56 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param remainingNanos 以数据库为准的剩余纳秒数
      * @return 续租时可替换的中断计划
      */
-    private ScheduledFuture<?> CancelAtDeadline(ScheduledExecutorService timer, FutureTask<Void> work, long remainingNanos) {
-        return timer.schedule(new Runnable() {
+    private ScheduledFuture<?> cancelAtDeadline(ScheduledExecutorService timer, FutureTask<Void> work, long remainingNanos) {
+        return timer.schedule(TraceContext.wrap(new Runnable() {
             /** 中断尚未完成的任务。无入参，无返回值。 */
             @Override
             public void run() {
                 work.cancel(true);
             }
-        }, remainingNanos, TimeUnit.NANOSECONDS);
+        }), remainingNanos, TimeUnit.NANOSECONDS);
     }
 
     /** 使用本次投递凭证领取消息，返回可执行的快照。已确认尝试冲突时告警并跳过。 */
-    private Optional<JobExecution> Claim(ExecutionMessage message, UUID deliveryToken) {
+    private Optional<JobExecution> claim(ExecutionMessage message, UUID deliveryToken) {
         try {
-            return transaction.Claim(message, deliveryToken);
+            return transaction.claim(message, deliveryToken);
         } catch (DuplicateKeyException exception) {
-            if (!transaction.AttemptExists(message)) {
+            if (!transaction.attemptExists(message)) {
                 throw exception;
             }
-            logger.error("执行仍为 WAITING 但尝试记录已存在，领取已回滚，跳过重复执行，消息={}", message);
+            log.error("执行仍为 WAITING 但尝试记录已存在，领取已回滚，跳过重复执行，消息={}", message);
             return Optional.empty();
         }
     }
 
     /** 根据消息和已提交的快照启动虚拟线程，返回可中断且保留业务结果的任务。 */
-    private FutureTask<Void> StartWork(ExecutionMessage message, JobExecution jobExecution) {
+    private FutureTask<Void> startWork(ExecutionMessage message, JobExecution jobExecution) {
         FutureTask<Void> work = new FutureTask<>(new Runnable() {
             /** 在事务外执行一次打印。无入参，无返回值。 */
             @Override
             public void run() {
                 if (benchmarkEvents != null) {
-                    benchmarkEvents.Start(message);
+                    benchmarkEvents.start(message);
                 }
-                Print(message, jobExecution);
+                print(message, jobExecution);
             }
         }, null);
-        Thread.startVirtualThread(work);
+        TraceContext.start(work);
         return work;
     }
 
     /** 根据消息和业务任务等待一个续租周期，仅结果提交成功时返回 true，其他情况需重查执行权。 */
-    private boolean WaitAndFinish(ExecutionMessage message, FutureTask<Void> work) throws InterruptedException {
+    private boolean waitAndFinish(ExecutionMessage message, FutureTask<Void> work) throws InterruptedException {
         Throwable failure = null;
         try {
-            work.get(transaction.RenewalIntervalMillis(), TimeUnit.MILLISECONDS);
+            work.get(transaction.renewalIntervalMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException | CancellationException exception) {
             return false;
         } catch (ExecutionException exception) {
             failure = exception.getCause();
         }
-        return transaction.Finish(message, failure);
+        return transaction.finish(message, failure);
     }
 
     /**
@@ -239,8 +256,8 @@ public class RabbitExecutionConsumer implements ChannelAwareMessageListener {
      * @param message 执行及尝试编号的来源
      * @param jobExecution 领取时读取的快照
      */
-    protected void Print(ExecutionMessage message, JobExecution jobExecution) {
-        logger.info("executionId={} attemptNo={} jobId={} jobName={} scheduledTime={}",
+    protected void print(ExecutionMessage message, JobExecution jobExecution) {
+        log.info("executionId={} attemptNo={} jobId={} jobName={} scheduledTime={}",
                 message.executionId(), message.attemptNo(), jobExecution.jobId(),
                 jobExecution.jobName(), jobExecution.scheduledTime());
     }

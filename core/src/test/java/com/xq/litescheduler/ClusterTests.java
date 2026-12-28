@@ -3,8 +3,10 @@ package com.xq.litescheduler;
 import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardAllocator;
 import com.xq.litescheduler.leader.ShardLease;
+import com.xq.litescheduler.leader.mapper.ClusterLeaseMapper;
 import com.xq.litescheduler.scheduler.MySqlJobScheduler;
 import com.xq.litescheduler.scheduler.ScheduledJob;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -20,128 +22,173 @@ import java.sql.SQLException;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** 在独立 MySQL 事务内模拟两台调度器的租约到期和接管，每例回滚。 */
-@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false"})
+@SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false",
+        "litescheduler.scheduler.batch-size=1"})
 @EnabledIfSystemProperty(named = "cluster.test.mysql", matches = "true")
 @Transactional
 class ClusterTests {
 
-    @Autowired
-    private JdbcClient jdbcClient;
-    @Autowired
-    private ClusterLeases leases;
-    @Autowired
-    private ShardAllocator allocator;
-    @Autowired
-    private MySqlJobScheduler scheduler;
+    private final JdbcClient jdbcClient;
+    private final ClusterLeases leases;
+    private final ShardAllocator allocator;
+    private final MySqlJobScheduler scheduler;
+    private final ClusterLeaseMapper mapper;
 
-    /** 同一时刻只能有一位 Leader，过期后原任期不能复用。 */
+    @Autowired
+    ClusterTests(JdbcClient jdbcClient, ClusterLeases leases, ShardAllocator allocator, MySqlJobScheduler scheduler,
+                 ClusterLeaseMapper mapper) {
+        this.jdbcClient = jdbcClient;
+        this.leases = leases;
+        this.allocator = allocator;
+        this.scheduler = scheduler;
+        this.mapper = mapper;
+    }
+
+    @DisplayName("同一时刻只能有一位 Leader，过期后原任期不能复用")
     @Test
-    void ElectOnlyAfterExpiryAndRenewOnlyTheSameTerm() {
-        ClusterLeases other = new ClusterLeases(jdbcClient, 16, 12);
-        leases.Heartbeat();
-        other.Heartbeat();
-        long firstTerm = leases.Elect(0);
+    void electOnlyAfterExpiryAndRenewOnlyTheSameTerm() {
+        ClusterLeases other = new ClusterLeases(mapper, 16, 12);
+        leases.heartbeat();
+        other.heartbeat();
+        long firstTerm = leases.elect(0);
         assertThat(firstTerm).isPositive();
-        assertThat(leases.Elect(firstTerm)).isEqualTo(firstTerm);
-        assertThat(leases.Elect(firstTerm + 1)).isZero();
-        assertThat(other.Elect(firstTerm)).isZero();
+        assertThat(leases.elect(firstTerm)).isEqualTo(firstTerm);
+        assertThat(leases.elect(firstTerm + 1)).isZero();
+        assertThat(other.elect(firstTerm)).isZero();
         jdbcClient.sql("UPDATE leader_lease SET lease_until = UTC_TIMESTAMP(6) WHERE lease_id = 1").update();
-        assertThat(other.Elect(0)).isEqualTo(firstTerm + 1);
-        assertThat(leases.Elect(firstTerm)).isZero();
+        assertThat(other.elect(0)).isEqualTo(firstTerm + 1);
+        assertThat(leases.elect(firstTerm)).isZero();
     }
 
-    /** 新节点最多接管两个分片，交接期间旧节点停止接单，过期前新节点不得开工。 */
+    @DisplayName("交接期间旧节点停止接单，新节点在租约到期后按配额接管")
     @Test
-    void HandOverOnlyAfterExpiryAndFenceOldShardEpochs() {
-        leases.Heartbeat();
-        long term = leases.Elect(0);
-        allocator.Balance(term);
-        assertThat(leases.Owned()).hasSize(16);
-        ShardLease first = leases.Owned().getFirst();
-        assertThat(leases.Renew(first)).isTrue();
-        ClusterLeases other = new ClusterLeases(jdbcClient, 2, 12);
-        other.Heartbeat();
-        allocator.Balance(term + 1);
-        assertThat(leases.Owned()).hasSize(16);
-        allocator.Balance(term);
-        assertThat(leases.Owned()).hasSize(14);
-        assertThat(other.Owned()).isEmpty();
+    void handOverOnlyAfterExpiryAndFenceOldShardEpochs() {
+        leases.heartbeat();
+        long term = leases.elect(0);
+        allocator.balance(term);
+        assertThat(leases.owned()).hasSize(16);
+        ShardLease first = leases.owned().getFirst();
+        assertThat(leases.renew(first)).isTrue();
+        ClusterLeases other = new ClusterLeases(mapper, 2, 12);
+        other.heartbeat();
+        allocator.balance(term + 1);
+        assertThat(leases.owned()).hasSize(16);
+        allocator.balance(term);
+        assertThat(leases.owned()).hasSize(14);
+        assertThat(other.owned()).isEmpty();
         jdbcClient.sql("UPDATE scheduler_shard SET lease_until = UTC_TIMESTAMP(6) WHERE handing_over").update();
-        allocator.Balance(term);
-        assertThat(other.Owned()).hasSize(2);
-        assertThat(leases.Owned()).hasSize(14);
+        allocator.balance(term);
+        assertThat(other.owned()).hasSize(2);
+        assertThat(leases.owned()).hasSize(14);
         jdbcClient.sql("UPDATE scheduler_shard SET lease_until = UTC_TIMESTAMP(6)").update();
-        allocator.Balance(term);
-        assertThat(leases.Renew(first)).isFalse();
-        assertThat(leases.LockValid(first)).isFalse();
-        assertThat(leases.LockValid(leases.Owned().getFirst())).isTrue();
+        allocator.balance(term);
+        assertThat(leases.renew(first)).isFalse();
+        assertThat(leases.lockValid(first)).isFalse();
+        assertThat(leases.lockValid(leases.owned().getFirst())).isTrue();
     }
 
-    /** 无授权时不读取到期任务，同一进程再次接管后旧快照失效，新快照只提交一次。 */
+    @DisplayName("同一事务重复检查分片时仍能观察到数据库中的租约到期")
     @Test
-    void OnlyTheCurrentShardEpochCanSchedule() {
+    void rechecksLockedLeaseAfterItExpiresInTheSameTransaction() {
+        leases.heartbeat();
+        allocator.balance(leases.elect(0));
+        ShardLease shard = leases.owned().getFirst();
+        assertThat(leases.lockValid(shard)).isTrue();
+        // 绕过 Mapper 更新，保证本次复核不会因 Mapper 写操作自动清缓存而误通过。
+        jdbcClient.sql("UPDATE scheduler_shard SET lease_until = UTC_TIMESTAMP(6) WHERE shard_id = ?")
+                .param(shard.shardId()).update();
+        assertThat(leases.lockValid(shard)).isFalse();
+        assertThat(leases.owned()).doesNotContain(shard);
+    }
+
+    @DisplayName("无授权不读取到期任务，重新接管后旧快照失效，新快照只提交一次")
+    @Test
+    void onlyTheCurrentShardEpochCanSchedule() {
         jdbcClient.sql("""
                 INSERT INTO scheduler_job (job_name, cron_expression, next_fire_time, shard_id)
                 VALUES ('接管', '0 0 8 * * *', UTC_DATE() - INTERVAL 2 DAY, 9)
                 """).update();
-        assertThat(scheduler.FindDueJobs(5)).isEmpty();
-        leases.Heartbeat();
-        long term = leases.Elect(0);
-        allocator.Balance(term);
-        ScheduledJob stale = scheduler.FindDueJobs(5).getFirst();
+        assertThat(scheduler.findDueJobs(5)).isEmpty();
+        leases.heartbeat();
+        long term = leases.elect(0);
+        allocator.balance(term);
+        ScheduledJob stale = scheduler.findDueJobs(5).getFirst();
         jdbcClient.sql("UPDATE scheduler_shard SET lease_until = UTC_TIMESTAMP(6) WHERE shard_id = 9").update();
-        allocator.Balance(term);
-        assertThat(scheduler.TryClaim(stale)).isEmpty();
-        ScheduledJob current = scheduler.FindDueJobs(5).getFirst();
-        assertThat(scheduler.TryClaim(current)).isPresent();
-        assertThat(scheduler.TryClaim(current)).isEmpty();
-        assertThat(scheduler.FindDueJobs(5)).isEmpty();
+        allocator.balance(term);
+        assertThat(scheduler.tryClaim(stale)).isEmpty();
+        ScheduledJob current = scheduler.findDueJobs(5).getFirst();
+        assertThat(scheduler.tryClaim(current)).isPresent();
+        assertThat(scheduler.tryClaim(current)).isEmpty();
+        assertThat(scheduler.findDueJobs(5)).isEmpty();
         assertThat(jdbcClient.sql("""
                 SELECT e.shard_id FROM job_execution e JOIN job_outbox o ON o.execution_id = e.execution_id
                 WHERE e.job_id = ? AND o.attempt_no = 1 AND o.status = 'PENDING'
                 """).param(current.jobDefinition().jobId()).query(Integer.class).single()).isEqualTo(9);
     }
 
-    /** 新增十六个排在前面的节点后，原节点仍有心跳但配额为零，必须交出全部分片。 */
+    @DisplayName("同一分片两条计划在同一秒到期时，逐条翻页仍各生成一次执行和待发消息")
     @Test
-    void LiveNodeWithZeroQuotaStopsRenewing() {
-        leases.Heartbeat();
-        long term = leases.Elect(0);
-        allocator.Balance(term);
-        assertThat(leases.Owned()).hasSize(16);
+    void scansEqualFireTimesAcrossPagesWithoutSkippingOrDuplicating() {
+        scheduler.checkConfiguration();
+        leases.heartbeat();
+        allocator.balance(leases.elect(0));
+        jdbcClient.sql("""
+                INSERT INTO scheduler_job (job_name, cron_expression, next_fire_time, shard_id)
+                VALUES ('同秒计划甲', '0 0 8 * * *', '2001-06-01 00:00:00', 9),
+                       ('同秒计划乙', '0 0 8 * * *', '2001-06-01 00:00:00', 9)
+                """).update();
+
+        scheduler.scanDueJobs();
+
+        assertThat(jdbcClient.sql("""
+                SELECT e.job_name
+                FROM job_execution e JOIN job_outbox o ON o.execution_id = e.execution_id
+                WHERE e.shard_id = 9 AND e.scheduled_time = '2001-06-01 00:00:00'
+                  AND e.status = 'WAITING' AND o.attempt_no = 1 AND o.status = 'PENDING'
+                ORDER BY e.execution_id
+                """).query(String.class).list()).containsExactly("同秒计划甲", "同秒计划乙");
+    }
+
+    @DisplayName("新增十六个排在前面的节点后，配额为零的原节点必须交出全部分片")
+    @Test
+    void liveNodeWithZeroQuotaStopsRenewing() {
+        leases.heartbeat();
+        long term = leases.elect(0);
+        allocator.balance(term);
+        assertThat(leases.owned()).hasSize(16);
         // 用固定编号让新增节点的排序均早于本进程的随机 UUID。
         for (int index = 0; index < 16; index++) {
             jdbcClient.sql("""
                     INSERT INTO scheduler_node (node_id, heartbeat_at, capacity) VALUES (?, UTC_TIMESTAMP(6), 1)
                     """).param("00000000-0000-0000-0000-%012d".formatted(index)).update();
         }
-        allocator.Balance(term);
-        assertThat(leases.Owned()).isEmpty();
+        allocator.balance(term);
+        assertThat(leases.owned()).isEmpty();
     }
 
-    /** 用独立数据源连接占住节点容量，续租和增加分片都应跳过，不能读取未提交的空位。 */
+    @DisplayName("独立连接占用节点容量时，续租和增加分片均跳过未提交的空位")
     @Test
-    void CapacityChangesExcludeRenewalAndNewAssignments(@Autowired DataSource dataSource) throws SQLException {
-        long term = leases.Elect(0);
+    void capacityChangesExcludeRenewalAndNewAssignments(@Autowired DataSource dataSource) throws SQLException {
+        long term = leases.elect(0);
         jdbcClient.sql("""
                 UPDATE scheduler_shard SET owner_id = ?, epoch = 1, lease_until = UTC_TIMESTAMP(6) + INTERVAL 1 MINUTE
                 WHERE shard_id = 0
-                """).param(leases.NodeId()).update();
-        ShardLease shard = leases.Owned().getFirst();
+                """).param(leases.nodeId()).update();
+        ShardLease shard = leases.owned().getFirst();
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try (PreparedStatement statement = connection.prepareStatement("""
                     INSERT INTO scheduler_node (node_id, heartbeat_at, capacity) VALUES (?, UTC_TIMESTAMP(6), 1)
                     """)) {
-                statement.setString(1, leases.NodeId());
+                statement.setString(1, leases.nodeId());
                 statement.executeUpdate();
-                assertThat(leases.Renew(shard)).isFalse();
-                assertThat(leases.Assign(term, 1, leases.NodeId())).isFalse();
+                assertThat(leases.renew(shard)).isFalse();
+                assertThat(leases.assign(term, 1, leases.nodeId())).isFalse();
             } finally {
                 connection.rollback();
             }
         }
-        leases.Heartbeat();
-        assertThat(leases.Renew(shard)).isTrue();
+        leases.heartbeat();
+        assertThat(leases.renew(shard)).isTrue();
     }
 }

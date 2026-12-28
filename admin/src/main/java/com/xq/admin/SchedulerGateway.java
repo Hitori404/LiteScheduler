@@ -16,9 +16,12 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Iterator;
 
-import static org.springframework.http.HttpStatus.*;
+import static org.springframework.http.HttpStatus.BAD_GATEWAY;
+import static org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE;
 
+/** 按就绪状态选择本机调度节点，写请求发出后即使响应丢失也不能自动重发。 */
 @Component
 public class SchedulerGateway {
     private final ObjectMapper json;
@@ -29,6 +32,7 @@ public class SchedulerGateway {
             .proxy(ProxySelector.of(null))
             .connectTimeout(Duration.ofMillis(600)).build();
 
+    /** 管理凭据仅用于服务端指定的内部请求。 */
     public SchedulerGateway(ObjectMapper json, @Value("${console.token:}") String token, InstanceProbes probes) {
         this.json = json;
         this.token = token;
@@ -44,9 +48,9 @@ public class SchedulerGateway {
     }
 
     JsonNode send(String method, String path, Object body, boolean internal) {
-        var candidates = probes.readyInstances().iterator();
+        Iterator<String> candidates = probes.readyInstances().iterator();
         while (candidates.hasNext()) {
-            var request = HttpRequest.newBuilder(URI.create(candidates.next() + path))
+            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(candidates.next() + path))
                     .timeout(Duration.ofSeconds(internal ? 24 : 6));
             if (internal) {
                 request.header("X-Admin-Token", token);
@@ -57,7 +61,7 @@ public class SchedulerGateway {
             request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                     : HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body)));
             try {
-                var response = client.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+                HttpResponse<byte[]> response = client.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
                 int code = response.statusCode();
                 if (code >= 400) {
                     throw new ResponseStatusException(HttpStatusCode.valueOf(code), errorDetail(response));
@@ -68,10 +72,10 @@ public class SchedulerGateway {
                 return json.readTree(response.body());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new ResponseStatusException(BAD_GATEWAY, "请求已中断");
+                throw new ResponseStatusException(BAD_GATEWAY, "请求已中断", e);
             } catch (IOException | JacksonException e) {
                 if (!"GET".equals(method)) {
-                    throw new ResponseStatusException(BAD_GATEWAY, "未收到有效的调度实例响应");
+                    throw new ResponseStatusException(BAD_GATEWAY, "未收到有效的调度实例响应", e);
                 }
             }
         }
@@ -84,7 +88,7 @@ public class SchedulerGateway {
     private String errorDetail(HttpResponse<byte[]> response) {
         if (response.statusCode() < 500) {
             try {
-                var detail = json.readTree(response.body()).path("detail");
+                JsonNode detail = json.readTree(response.body()).path("detail");
                 if (detail.isString()) {
                     return detail.asString();
                 }

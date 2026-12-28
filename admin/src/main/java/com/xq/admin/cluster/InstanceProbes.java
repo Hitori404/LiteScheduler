@@ -1,5 +1,6 @@
 package com.xq.admin.cluster;
 
+import com.xq.admin.common.TraceContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.JacksonException;
@@ -21,15 +22,18 @@ import java.util.stream.Stream;
 
 import static com.xq.admin.cluster.Compose.Instance;
 
+/** 按预配置端口采集就绪状态与运行指标，单个节点失败不影响其他节点。 */
 @Component
 public class InstanceProbes {
-    static final String QUEUE = "lite-scheduler.execution";
+    /** 运行指标必须来自约定的执行队列，避免误读其他服务的消息数。 */
+    public static final String QUEUE = "lite-scheduler.execution";
 
-    record Probe(boolean reachable, Boolean ready, String nodeId, String executorId,
+    /** 同一实例的采样，未获取的状态和计数保留空值。 */
+    public record Probe(boolean reachable, Boolean ready, String nodeId, String executorId,
                  String consumerState, Long readyMessages) {}
     private record Reply(int status, JsonNode body) {
         String readyNodeId() {
-            var id = body.path("nodeId");
+            JsonNode id = body.path("nodeId");
             return status == 200 && id.isString() && !id.asString().isBlank() ? id.asString() : null;
         }
     }
@@ -44,6 +48,7 @@ public class InstanceProbes {
         this(json, Stream.of(Instance.values()).map(instance -> instance.port).toList());
     }
 
+    /** 使用给定端口顺序探测本机节点，复制端口列表以避免外部修改。 */
     public InstanceProbes(ObjectMapper json, List<Integer> ports) {
         this.json = json;
         this.ports = List.copyOf(ports);
@@ -60,22 +65,24 @@ public class InstanceProbes {
         return "http://127.0.0.1:" + port;
     }
 
-    Map<Instance, Probe> sample(boolean readyCheck) {
-        var pending = new EnumMap<Instance, CompletableFuture<Probe>>(Instance.class);
+    /** 并行探测所有固定节点，按槽位顺序合并。 */
+    public Map<Instance, Probe> sample(boolean readyCheck) {
+        EnumMap<Instance, CompletableFuture<Probe>> pending = new EnumMap<>(Instance.class);
         for (Instance instance : Instance.values()) {
             pending.put(instance, CompletableFuture.supplyAsync(() -> probe(instance, readyCheck),
-                    Thread::startVirtualThread));
+                    TraceContext::start));
         }
-        var probes = new EnumMap<Instance, Probe>(Instance.class);
+        EnumMap<Instance, Probe> probes = new EnumMap<>(Instance.class);
         pending.forEach((key, task) -> probes.put(key, task.join()));
         return probes;
     }
 
-    Probe probe(Instance instance, boolean readyCheck) {
-        var base = baseUrl(instance.port);
-        var runtime = CompletableFuture.supplyAsync(() -> get(base + "/runtime", 1100), Thread::startVirtualThread);
-        var readiness = readyCheck ? get(base + "/ready", 1100) : new Reply(0, json.missingNode());
-        var info = runtime.join();
+    /** 核对就绪端点和运行端点的节点身份，避免混用重启前后的数据。 */
+    public Probe probe(Instance instance, boolean readyCheck) {
+        String base = baseUrl(instance.port);
+        CompletableFuture<Reply> runtime = CompletableFuture.supplyAsync(() -> get(base + "/runtime", 1100), TraceContext::start);
+        Reply readiness = readyCheck ? get(base + "/ready", 1100) : new Reply(0, json.missingNode());
+        Reply info = runtime.join();
         String readyId = readiness.readyNodeId();
         String runtimeId = info.body.path("nodeId").asString(null);
         boolean current = info.status == 200 && runtimeId != null
@@ -91,15 +98,15 @@ public class InstanceProbes {
     }
 
     private Reply get(String url, int timeoutMillis) {
-        var request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMillis(timeoutMillis)).build();
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMillis(timeoutMillis)).build();
         try {
-            var response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
             JsonNode body = response.statusCode() == 200 ? json.readTree(response.body()) : json.missingNode();
             return new Reply(response.statusCode(), body);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         } catch (IOException | JacksonException ignored) {
-            // A failed probe must not erase the other instances' samples.
+            // 单个端口不可用时保留其他实例的采样结果。
         }
         return new Reply(0, json.missingNode());
     }
