@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.executor.mapper.BenchmarkEventMapper">
+    <!-- 启动前核实压测事件表已就绪。 -->
+    <select id="checkSchema" resultType="java.time.LocalDateTime" useCache="false">
+        SELECT observed_at FROM benchmark_event LIMIT 0
+    </select>
+
+    <!-- 每次查询实时检查演练连接是否仍持有命名锁。 -->
+    <select id="isHoldRequested" resultType="boolean" useCache="false">
+        SELECT IS_USED_LOCK('lite_hold_ack') IS NOT NULL
+    </select>
+
+    <!-- 按数据库时钟追加入口事件，保留重复投递的原始记录。 -->
+    <insert id="insertEvent">
+        INSERT INTO benchmark_event (event_type, execution_id, message_id, attempt_no, observed_at)
+        VALUES (#{eventType}, #{message.executionId}, #{message.messageId}, #{message.attemptNo}, UTC_TIMESTAMP(6))
+    </insert>
+</mapper>

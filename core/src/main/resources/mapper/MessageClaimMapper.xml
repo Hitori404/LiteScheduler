@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.messaging.mapper.MessageClaimMapper">
+    <!-- 仅校验待发消息表所需的列，不读取业务数据。 -->
+    <select id="checkSchema" resultType="long" useCache="false">
+        SELECT message_id, execution_id, attempt_no, status, claim_token, lease_until,
+               failure_count, last_error, next_send_at, sent_at, dispatch_at
+        FROM job_outbox LIMIT 0
+    </select>
+
+    <!-- 按可领取时间和编号排序加锁，跳过其他实例持有的记录。 -->
+    <select id="lockDue" resultType="com.xq.litescheduler.messaging.ClaimedMessage" useCache="false">
+        SELECT message_id, execution_id, attempt_no, failure_count, UUID() AS claim_token
+        FROM job_outbox
+        WHERE dispatch_at &lt;= UTC_TIMESTAMP(6)
+        ORDER BY dispatch_at, message_id
+        LIMIT #{batchSize} FOR UPDATE SKIP LOCKED
+    </select>
+
+    <!-- 为已锁定消息写入本轮独有的凭证和以秒为单位的租约。 -->
+    <update id="claim">
+        UPDATE job_outbox
+        SET status = 'CLAIMED', claim_token = #{claim.claimToken}, lease_until = UTC_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND,
+            next_send_at = NULL
+        WHERE message_id = #{claim.messageId}
+    </update>
+
+    <!-- 仅当前有效凭证可确认发布，返回更新行数。 -->
+    <update id="markSent">
+        UPDATE job_outbox
+        SET status = 'SENT', sent_at = UTC_TIMESTAMP(6), claim_token = NULL, lease_until = NULL
+        WHERE message_id = #{claim.messageId} AND claim_token = #{claim.claimToken} AND status = 'CLAIMED' AND lease_until > UTC_TIMESTAMP(6)
+    </update>
+
+    <!-- 失败计数、微秒级延时重发和释放租约在同一条更新中完成。 -->
+    <update id="markFailed">
+        UPDATE job_outbox
+        SET status = 'PENDING', failure_count = failure_count + 1, last_error = LEFT(#{reason,jdbcType=VARCHAR}, 512),
+            next_send_at = UTC_TIMESTAMP(6) + INTERVAL #{delayMicros} MICROSECOND,
+            claim_token = NULL, lease_until = NULL
+        WHERE message_id = #{claim.messageId} AND claim_token = #{claim.claimToken} AND status = 'CLAIMED' AND lease_until > UTC_TIMESTAMP(6)
+    </update>
+</mapper>

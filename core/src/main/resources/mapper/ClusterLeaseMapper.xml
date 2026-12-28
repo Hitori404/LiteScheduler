@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.leader.mapper.ClusterLeaseMapper">
+    <insert id="heartbeat">
+        INSERT INTO scheduler_node (node_id, heartbeat_at, capacity)
+        VALUES (#{nodeId}, UTC_TIMESTAMP(6), #{capacity})
+        ON DUPLICATE KEY UPDATE heartbeat_at = UTC_TIMESTAMP(6), capacity = #{capacity}
+    </insert>
+
+    <!-- 先锁定选主行，再以另一条语句的时钟判断过期。锁等待时间不能计入下一任期。 -->
+    <select id="lockTerm" resultType="long" useCache="false" flushCache="true">
+        SELECT term FROM leader_lease WHERE lease_id = 1 FOR UPDATE
+    </select>
+
+    <update id="elect">
+        UPDATE leader_lease
+        SET owner_id = #{nodeId}, term = term + 1, lease_until = UTC_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND
+        WHERE lease_id = 1 AND lease_until &lt;= UTC_TIMESTAMP(6)
+    </update>
+
+    <update id="renewLeader">
+        UPDATE leader_lease SET lease_until = UTC_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND
+        WHERE lease_id = 1 AND owner_id = #{nodeId} AND term = #{term} AND lease_until > UTC_TIMESTAMP(6)
+    </update>
+
+    <select id="listOwned" resultType="com.xq.litescheduler.leader.ShardLease" useCache="false">
+        SELECT shard_id, epoch, owner_id FROM scheduler_shard
+        WHERE owner_id = #{nodeId} AND NOT handing_over AND lease_until > UTC_TIMESTAMP(6) ORDER BY shard_id
+    </select>
+
+    <update id="renewShard">
+        UPDATE scheduler_shard SET lease_until = UTC_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND
+        WHERE shard_id = #{shard.shardId} AND owner_id = #{shard.ownerId} AND epoch = #{shard.epoch}
+          AND NOT handing_over AND lease_until > UTC_TIMESTAMP(6)
+    </update>
+
+    <!-- 调度与恢复先取得共享锁，避开正在交接的行。复核时单独读取数据库当前时间。 -->
+    <select id="lockShardForShare" resultType="boolean" useCache="false" flushCache="true">
+        SELECT owner_id = #{shard.ownerId} AND epoch = #{shard.epoch} AND NOT handing_over
+        FROM scheduler_shard WHERE shard_id = #{shard.shardId} FOR SHARE SKIP LOCKED
+    </select>
+
+    <select id="isShardValid" resultType="boolean" useCache="false" flushCache="true">
+        SELECT lease_until > UTC_TIMESTAMP(6) FROM scheduler_shard WHERE shard_id = #{shardId} FOR SHARE
+    </select>
+
+    <select id="listLiveNodes" resultType="com.xq.litescheduler.leader.NodeCapacity" useCache="false">
+        SELECT node_id, capacity FROM scheduler_node
+        WHERE heartbeat_at > UTC_TIMESTAMP(6) - INTERVAL #{leaseSeconds} SECOND ORDER BY node_id
+    </select>
+
+    <!-- 分配与交接的锁顺序为选主行、分片行，分配还需锁定目标节点容量。 -->
+    <select id="lockLeader" resultType="boolean" useCache="false" flushCache="true">
+        SELECT owner_id = #{nodeId} AND term = #{term} FROM leader_lease WHERE lease_id = 1 FOR UPDATE
+    </select>
+
+    <select id="isLeaderValid" resultType="boolean" useCache="false" flushCache="true">
+        SELECT lease_until > UTC_TIMESTAMP(6) FROM leader_lease WHERE lease_id = 1 FOR UPDATE
+    </select>
+
+    <select id="lockShard" resultType="int" useCache="false" flushCache="true">
+        SELECT shard_id FROM scheduler_shard WHERE shard_id = #{shardId} FOR UPDATE SKIP LOCKED
+    </select>
+
+    <update id="handOver">
+        UPDATE scheduler_shard SET handing_over = TRUE
+        WHERE shard_id = #{shard.shardId} AND owner_id = #{shard.ownerId} AND epoch = #{shard.epoch}
+          AND NOT handing_over AND lease_until > UTC_TIMESTAMP(6)
+    </update>
+
+    <select id="lockCapacity" resultType="string" useCache="false" flushCache="true">
+        SELECT node_id FROM scheduler_node WHERE node_id = #{ownerId} FOR UPDATE SKIP LOCKED
+    </select>
+
+    <select id="countAssigned" resultType="int" useCache="false">
+        SELECT COUNT(*) FROM scheduler_shard WHERE owner_id = #{ownerId} AND lease_until > UTC_TIMESTAMP(6)
+    </select>
+
+    <!-- 在更新语句中复核心跳、容量和选主任期。每次授权递增 epoch，阻止旧计划快照跨任期提交。 -->
+    <update id="assign">
+        UPDATE scheduler_shard s JOIN scheduler_node n ON n.node_id = #{ownerId}
+        JOIN leader_lease l ON l.lease_id = 1
+        SET s.owner_id = n.node_id, s.epoch = s.epoch + 1, s.handing_over = FALSE,
+            s.lease_until = UTC_TIMESTAMP(6) + INTERVAL #{leaseSeconds} SECOND
+        WHERE s.shard_id = #{shardId} AND (s.owner_id IS NULL OR s.lease_until &lt;= UTC_TIMESTAMP(6))
+          AND n.capacity > #{assigned} AND n.heartbeat_at > UTC_TIMESTAMP(6) - INTERVAL #{leaseSeconds} SECOND
+          AND l.owner_id = #{nodeId} AND l.term = #{term} AND l.lease_until > UTC_TIMESTAMP(6)
+    </update>
+
+    <select id="countShards" resultType="int">
+        SELECT COUNT(*) FROM scheduler_shard
+    </select>
+
+    <select id="listActive" resultType="com.xq.litescheduler.leader.ShardLease" useCache="false">
+        SELECT shard_id, epoch, owner_id FROM scheduler_shard
+        WHERE owner_id IS NOT NULL AND lease_until > UTC_TIMESTAMP(6) AND NOT handing_over
+        ORDER BY shard_id
+    </select>
+
+    <select id="listAvailable" resultType="int" useCache="false">
+        SELECT shard_id FROM scheduler_shard
+        WHERE owner_id IS NULL OR lease_until &lt;= UTC_TIMESTAMP(6) ORDER BY shard_id
+    </select>
+</mapper>

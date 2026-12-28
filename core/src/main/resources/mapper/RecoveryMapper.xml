@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.controller.mapper.RecoveryMapper">
+    <select id="deadline" resultType="java.time.LocalDateTime">
+        SELECT UTC_TIMESTAMP(6)
+    </select>
+    <select id="lastExecutionId" resultType="long">
+        SELECT COALESCE(MAX(execution_id), 0) FROM job_execution
+    </select>
+
+    <!-- 截止时间只限制本轮处理的数据范围，每一页仍要按数据库当前时间检查授权。 -->
+    <sql id="activeShard">
+        AND EXISTS (SELECT 1 FROM scheduler_shard
+                    WHERE shard_id = #{shard.shardId} AND owner_id = #{shard.ownerId}
+                      AND epoch = #{shard.epoch} AND NOT handing_over AND lease_until > UTC_TIMESTAMP(6))
+    </sql>
+    <select id="expired" resultType="com.xq.litescheduler.controller.RecoveryCandidate">
+        SELECT a.execution_id, a.attempt_no, a.lease_until AS due_time
+        FROM job_attempt a JOIN job_execution e
+          ON e.execution_id = a.execution_id AND e.current_attempt = a.attempt_no
+        WHERE a.shard_id = #{shard.shardId} AND a.finished_at IS NULL AND a.lease_until &lt;= #{deadline}
+          AND e.shard_id = a.shard_id AND e.status = 'RUNNING'
+        <include refid="activeShard"/>
+        <if test="cursor != null">
+            AND (a.lease_until > #{cursor.dueTime}
+                 OR (a.lease_until = #{cursor.dueTime} AND a.execution_id > #{cursor.executionId}))
+        </if>
+        ORDER BY a.lease_until, a.execution_id LIMIT #{limit}
+    </select>
+    <select id="retries" resultType="com.xq.litescheduler.controller.RecoveryCandidate">
+        SELECT execution_id, current_attempt AS attempt_no, next_retry_time AS due_time
+        FROM job_execution WHERE shard_id = #{shard.shardId} AND status = #{status}
+          AND next_retry_time &lt;= #{deadline} AND current_attempt &lt; max_attempts
+        <include refid="activeShard"/>
+        <if test="cursor != null">
+            AND (next_retry_time > #{cursor.dueTime}
+                 OR (next_retry_time = #{cursor.dueTime} AND execution_id > #{cursor.executionId}))
+        </if>
+        ORDER BY next_retry_time, execution_id LIMIT #{limit}
+    </select>
+    <select id="waiting" resultType="com.xq.litescheduler.controller.WaitingIssue">
+        SELECT e.execution_id, e.current_attempt AS attempt_no, o.message_id
+        FROM job_execution e LEFT JOIN job_outbox o
+          ON o.execution_id = e.execution_id AND o.attempt_no = e.current_attempt
+        WHERE e.shard_id = #{shard.shardId} AND e.status = 'WAITING'
+          AND e.execution_id > #{cursor} AND e.execution_id &lt;= #{lastId}
+          AND (o.message_id IS NULL OR
+               (o.status = 'SENT' AND o.sent_at &lt;= UTC_TIMESTAMP(6) - INTERVAL #{seconds} SECOND))
+        <include refid="activeShard"/>
+        ORDER BY e.execution_id LIMIT #{limit}
+    </select>
+
+    <!-- 分片、执行、尝试按此顺序加锁。发生冲突交给下一轮扫描，不阻塞同分片其他候选。 -->
+    <select id="lockExecution" resultType="com.xq.litescheduler.controller.mapper.RecoveryMapper$LockedExecution">
+        SELECT status, next_retry_time, max_attempts FROM job_execution
+        WHERE execution_id = #{candidate.executionId} AND shard_id = #{shard.shardId}
+          AND current_attempt = #{candidate.attemptNo} FOR UPDATE SKIP LOCKED
+    </select>
+    <select id="lockUnfinished" resultType="boolean">
+        SELECT finished_at IS NULL AND shard_id = #{shard.shardId} FROM job_attempt
+        WHERE execution_id = #{candidate.executionId} AND attempt_no = #{candidate.attemptNo}
+        FOR UPDATE SKIP LOCKED
+    </select>
+    <update id="advanceRetry">
+        UPDATE job_execution SET status = 'WAITING', current_attempt = #{nextAttempt}, next_retry_time = NULL
+        WHERE execution_id = #{executionId} AND next_retry_time &lt;= UTC_TIMESTAMP(6)
+          AND current_attempt &lt; max_attempts
+    </update>
+</mapper>

@@ -1,6 +1,8 @@
 package com.xq.admin.batch;
 
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import java.util.Map;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -19,10 +21,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @EnabledIfSystemProperty(named = "batches.test.mysql", matches = "true")
 @Transactional
 class ClusterBatchTests {
-    @Autowired JdbcClient jdbc;
-    @Autowired ClusterBatch cluster;
+    private final JdbcClient jdbc;
+    private final ClusterBatch cluster;
+
+    @Autowired
+    ClusterBatchTests(JdbcClient jdbc, ClusterBatch cluster) {
+        this.jdbc = jdbc;
+        this.cluster = cluster;
+    }
 
     @Test
+    @DisplayName("缺失与失败执行计入积压，未采集的启动耗时保留空值")
     void missingAndFailedOccurrencesStayInBacklogAndNoClaimTimeIsSubstitutedForStart() {
         String id = UUID.randomUUID().toString();
         jdbc.sql("CALL register_benchmark(?,1,'*/5 * * * * *','2026-01-01 00:00:00')").param(id).update();
@@ -34,7 +43,7 @@ class ClusterBatchTests {
                 VALUES (?,'demo','2026-01-01 00:00:00','SUCCESS',1,UTC_TIMESTAMP()),
                        (?,'demo','2026-01-01 00:00:10','FAILED',1,UTC_TIMESTAMP())
                 """).params(job,job).update();
-        var summary = cluster.sample(id);
+        Map<String, Object> summary = cluster.sample(id);
         assertThat(summary).containsEntry("ok", false).containsEntry("stopped", true)
                 .containsEntry("cleanupAllowed", false).containsEntry("startP99", null)
                 .containsEntry("drainMs", null).containsEntry("due", 3L)

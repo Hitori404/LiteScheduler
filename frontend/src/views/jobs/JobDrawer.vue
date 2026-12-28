@@ -138,7 +138,7 @@ function focusInvalid() {
     <Cron v-if="configuring" :initial="cron" @cancel="configuring=false" @apply="cron=$event; cronError=''; configuring=false" />
     <div v-else class="draft">
       <el-alert v-if="issue" type="error" :closable="false">{{ issue }}</el-alert>
-      <el-alert v-if="offline" type="warning" :closable="false">暂无可写调度实例，已保留草稿。<el-button link @click="emit('refresh')">刷新</el-button></el-alert>
+      <el-alert v-if="offline" type="warning" :closable="false">尚未确认有可写调度实例，已保留草稿。<el-button link @click="emit('refresh')">刷新</el-button></el-alert>
       <div v-if="plan" class="details">
         <div>#{{ plan.jobId }} <span>版本 {{ plan.version }} · {{ plan.enabled ? '已启用' : '已暂停' }}</span></div>
         <div>{{ plan.enabled ? '下次触发时间' : '暂停前计划时间' }} <span>{{ formatTime(plan.nextFireTime) }}</span></div>

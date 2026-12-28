@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.scheduler.mapper.SchedulerMapper">
+    <!-- 启动检查仅要求数据库解析实际使用的列，不读取业务记录。 -->
+    <select id="checkJobColumns" resultType="long">
+        SELECT job_id, job_name, cron_expression, next_fire_time, enabled, version, shard_id,
+               resource_id, program_arguments, timeout_seconds, max_attempts
+        FROM scheduler_job LIMIT 0
+    </select>
+
+    <select id="checkExecutionColumns" resultType="long">
+        SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, created_at, shard_id,
+               next_retry_time, manual_request_id, resource_id, program_arguments, timeout_seconds, max_attempts
+        FROM job_execution LIMIT 0
+    </select>
+
+    <select id="checkOutboxColumns" resultType="long">
+        SELECT message_id, execution_id, attempt_no, status, created_at FROM job_outbox LIMIT 0
+    </select>
+
+    <select id="isClusterReady" resultType="boolean">
+        SELECT COUNT(*) = 16 AND MIN(shard_id) = 0 AND MAX(shard_id) = 15
+               AND EXISTS (SELECT 1 FROM leader_lease WHERE lease_id = 1)
+        FROM scheduler_shard
+    </select>
+
+    <select id="checkClusterColumns" resultType="string">
+        SELECT n.node_id, n.heartbeat_at, n.capacity, l.owner_id, l.term, l.lease_until,
+               s.owner_id, s.epoch, s.lease_until, s.handing_over
+        FROM scheduler_node n, leader_lease l, scheduler_shard s LIMIT 0
+    </select>
+
+    <!-- 截止时间在整轮扫描中固定，授权有效性则每页按当前数据库时间重新检查。
+         按未推进前的计划时间和主键翻页，不能因多条计划同时到期而跳行。 -->
+    <select id="listDueJobs" resultType="com.xq.litescheduler.scheduler.bo.DueJob" useCache="false">
+        SELECT job_id, job_name, cron_expression, next_fire_time, version
+        FROM scheduler_job
+        WHERE shard_id = #{shard.shardId} AND enabled = TRUE AND next_fire_time &lt;= #{deadline}
+          AND EXISTS (SELECT 1 FROM scheduler_shard WHERE shard_id = #{shard.shardId}
+                      AND owner_id = #{shard.ownerId} AND epoch = #{shard.epoch} AND NOT handing_over
+                      AND lease_until > UTC_TIMESTAMP(6))
+        <if test="cursorTime != null">
+            AND (next_fire_time > #{cursorTime}
+                 OR (next_fire_time = #{cursorTime} AND job_id > #{cursorId}))
+        </if>
+        ORDER BY next_fire_time, job_id LIMIT #{batchSize}
+    </select>
+
+    <!-- 持有分片共享锁后按原版本、时间和启停状态抢占，避免过期快照覆盖管理端更新。 -->
+    <update id="advance">
+        UPDATE scheduler_job SET next_fire_time = #{nextFireTime}, version = version + 1
+        WHERE shard_id = #{job.shardLease.shardId} AND job_id = #{job.jobDefinition.jobId}
+          AND enabled = TRUE AND version = #{job.version}
+          AND next_fire_time = #{scheduledTime} AND next_fire_time &lt;= UTC_TIMESTAMP()
+          AND #{nextFireTime} > UTC_TIMESTAMP()
+    </update>
+
+    <!-- 从本事务锁定的计划保存快照。后续写入首次待发消息依赖同一连接回填的主键。 -->
+    <insert id="insertExecution" useGeneratedKeys="true" keyProperty="executionId" keyColumn="execution_id">
+        INSERT INTO job_execution (job_id, job_name, scheduled_time, manual_request_id, status,
+                                   current_attempt, shard_id, created_at, resource_id, program_arguments,
+                                   timeout_seconds, max_attempts)
+        SELECT job_id, job_name, #{scheduledTime,jdbcType=TIMESTAMP}, #{requestId,jdbcType=VARCHAR},
+               'WAITING', 1, shard_id, UTC_TIMESTAMP(6), resource_id, program_arguments, timeout_seconds, max_attempts
+        FROM scheduler_job WHERE job_id = #{jobId}
+    </insert>
+</mapper>

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.benchmark.mapper.BenchmarkBatchMapper">
+    <!-- 按批次编号幂等登记指定计划数和 UTC 首次触发时间。 -->
+    <update id="register">
+        CALL register_benchmark(#{id},#{count},#{cron},#{first})
+    </update>
+
+    <!-- 按数值升序返回本批计划的字符串编号。 -->
+    <select id="listJobIds" resultType="string" useCache="false">
+        SELECT job_id FROM benchmark_job WHERE batch_id = #{id} ORDER BY job_id
+    </select>
+
+    <!-- 与计划推进争用相同记录，递增版本阻止旧快照抢占，返回本次暂停的计划数。 -->
+    <update id="pauseJobs">
+        UPDATE benchmark_job b JOIN scheduler_job j ON j.job_id = b.job_id
+        SET j.enabled = FALSE, j.version = j.version + 1
+        WHERE b.batch_id = #{id} AND j.enabled = TRUE
+    </update>
+
+    <!-- 取得所有计划行锁后再以数据库时钟记录停止时间。 -->
+    <update id="markStopped">
+        UPDATE benchmark_batch SET stopped_at = UTC_TIMESTAMP(6) WHERE batch_id = #{id}
+    </update>
+
+    <!-- 统计本批所有尚未进入终态的执行。 -->
+    <select id="countRemaining" resultType="long" useCache="false">
+        SELECT COUNT(*) FROM benchmark_job b JOIN job_execution e ON e.job_id = b.job_id
+        WHERE b.batch_id = #{id} AND e.status NOT IN ('SUCCESS','FAILED','CANCELLED')
+    </select>
+
+    <!-- 持有批次锁后调用清理过程，仅删除本批明细并返回各表删除行数。 -->
+    <select id="clean" affectData="true" flushCache="true"
+            resultType="com.xq.litescheduler.benchmark.mapper.BenchmarkBatchMapper$Counts" useCache="false">
+        CALL clean_benchmark(#{id})
+    </select>
+
+    <!-- 按批次编号加排他锁，保证登记、停止和清理互斥。 -->
+    <select id="lockBatch" resultType="com.xq.litescheduler.benchmark.mapper.BenchmarkBatchMapper$Batch" useCache="false">
+        SELECT registered, cron_expression, first_fire_time, stopped_at, cleaned_at
+        FROM benchmark_batch WHERE batch_id = #{id} FOR UPDATE
+    </select>
+</mapper>

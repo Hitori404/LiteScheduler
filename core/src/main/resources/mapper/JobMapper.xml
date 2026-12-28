@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.job.mapper.JobMapper">
+    <!-- 与批次登记统一使用十进制主键文本的 CRC32。分片不存在时更新零行，由业务层回滚创建。 -->
+    <update id="assignShard">
+        UPDATE scheduler_job j JOIN scheduler_shard s ON s.shard_id = MOD(CRC32(CAST(j.job_id AS CHAR)), 16)
+        SET j.shard_id = s.shard_id WHERE j.job_id = #{jobId} AND j.shard_id = -1
+    </update>
+
+    <select id="existsJob" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM scheduler_job WHERE job_id = #{jobId})
+    </select>
+
+    <select id="existsBenchmarkJob" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM benchmark_job WHERE job_id = #{jobId})
+    </select>
+
+    <!-- 脚本绑定与核验状态受同一事务内的共享锁保护。 -->
+    <select id="lockReadyResource" resultType="long">
+        SELECT resource_id FROM program_resource
+        WHERE resource_id = #{resourceId} AND status = 'READY' FOR SHARE
+    </select>
+
+    <!-- 手动触发先锁计划，再锁请求对应的执行，重复请求即使版本已过期也返回原编号。 -->
+    <select id="lockRevision" resultType="com.xq.litescheduler.job.mapper.JobMapper$Revision">
+        SELECT version, last_edit_version FROM scheduler_job WHERE job_id = #{jobId} FOR UPDATE
+    </select>
+
+    <select id="lockManualExecution" resultType="long">
+        SELECT execution_id FROM job_execution
+        WHERE job_id = #{jobId} AND manual_request_id = #{requestId} FOR UPDATE
+    </select>
+
+    <select id="listJobs" resultType="com.xq.litescheduler.job.entity.Job">
+        SELECT job_id, job_name, cron_expression, enabled, next_fire_time, version,
+               resource_id, program_arguments, timeout_seconds, max_attempts
+        FROM scheduler_job WHERE job_id > #{cursor} ORDER BY job_id LIMIT #{limit}
+    </select>
+
+    <!-- 调度器或其他请求先修改版本时，旧请求不能覆盖新的触发点或启停状态。 -->
+    <update id="updateIfCurrent">
+        UPDATE scheduler_job
+        SET job_name = #{name}, cron_expression = #{cron}, next_fire_time = #{next},
+            enabled = #{enabled}, last_edit_version = version + 1, version = version + 1,
+            resource_id = #{settings.resourceId,jdbcType=BIGINT},
+            program_arguments = #{settings.programArguments,jdbcType=VARCHAR},
+            timeout_seconds = #{settings.timeoutSeconds,jdbcType=INTEGER}, max_attempts = #{settings.maxAttempts}
+        WHERE job_id = #{current.jobId} AND version = #{current.version} AND enabled = #{current.enabled}
+    </update>
+</mapper>

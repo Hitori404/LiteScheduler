@@ -2,12 +2,18 @@ package com.xq.litescheduler.program;
 
 import com.sun.net.httpserver.HttpServer;
 import com.xq.litescheduler.api.AttemptOutput;
-import org.junit.jupiter.api.*;
+import com.xq.litescheduler.execution.service.AttemptOutputService;
+import com.xq.litescheduler.program.mapper.DeliveryMapper;
+import com.xq.litescheduler.program.mapper.DownloadMapper;
+import com.xq.litescheduler.program.service.impl.DownloadServiceImpl;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -22,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -29,16 +36,32 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+/** 使用隔离 MySQL、临时卷和本地存储替身验证日志与产物交付。 */
 @SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.background.enabled=false"})
 @EnabledIfSystemProperty(named = "cluster.test.mysql", matches = "true")
 @Transactional
 class FileDeliveryTests {
-    @Autowired JdbcClient jdbc;
-    @Autowired JdbcTemplate batch;
-    @Autowired TransactionTemplate transactions;
-    @Autowired ObjectMapper json;
+    private final JdbcClient jdbc;
+    private final DeliveryMapper delivery;
+    private final DownloadMapper downloads;
+    private final AttemptOutputService outputs;
+    private final TransactionTemplate transactions;
+    private final ObjectMapper json;
+
+    @Autowired
+    FileDeliveryTests(JdbcClient jdbc, DeliveryMapper delivery, DownloadMapper downloads,
+                      AttemptOutputService outputs, TransactionTemplate transactions, ObjectMapper json) {
+        this.jdbc = jdbc;
+        this.delivery = delivery;
+        this.downloads = downloads;
+        this.outputs = outputs;
+        this.transactions = transactions;
+        this.json = json;
+    }
+
     @TempDir Path root;
     private final long id = 9007199254740993L;
     private final String volume = UUID.randomUUID().toString();
@@ -57,7 +80,7 @@ class FileDeliveryTests {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try (exchange) {
-                var key = exchange.getRequestURI().getPath();
+                String key = exchange.getRequestURI().getPath();
                 if (offline) {
                     exchange.sendResponseHeaders(503, -1);
                 } else if ("PUT".equals(exchange.getRequestMethod())) {
@@ -68,17 +91,20 @@ class FileDeliveryTests {
                     objects.remove(key);
                     exchange.sendResponseHeaders(204, -1);
                 } else if (objects.containsKey(key)) {
-                    var data = objects.get(key);
+                    byte[] data = objects.get(key);
                     exchange.sendResponseHeaders(200, data.length);
                     exchange.getResponseBody().write(data);
-                } else exchange.sendResponseHeaders(404, -1);
+                } else {
+                    exchange.sendResponseHeaders(404, -1);
+                }
             }
         });
         server.start();
         storage = new ProgramStorage(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "test", "test");
-        registry = new AttemptFiles(jdbc, batch, transactions, json, root, 7, 30);
-        worker = new FileDelivery(jdbc, registry, storage);
-        http = MockMvcBuilders.standaloneSetup(new AttemptDownload(jdbc, storage, "test")).build();
+        registry = new AttemptFiles(delivery, transactions, json, root, 7, 30);
+        worker = new FileDelivery(delivery, registry, storage);
+        http = MockMvcBuilders.standaloneSetup(
+                new AttemptDownload(new DownloadServiceImpl(downloads, storage), "test")).build();
     }
 
     @AfterEach
@@ -110,6 +136,7 @@ class FileDeliveryTests {
     }
 
     @Test
+    @DisplayName("迟到的首次尝试不覆盖成功结果且响应丢失不重复上传")
     void lateFirstAttemptDoesNotReplaceSuccessAndLostResponsesNeverDuplicatePuts() throws Exception {
         Path first = staged(1, "ARTIFACT", "第一份");
         Path next = staged(2, "ARTIFACT", "完成");
@@ -125,12 +152,12 @@ class FileDeliveryTests {
         assertThat(first).exists();
         http.perform(get(path(1, first)).header("X-Admin-Token", "test")).andExpect(status().isConflict());
         offline = false;
-        worker = new FileDelivery(jdbc, registry, storage);
+        worker = new FileDelivery(delivery, registry, storage);
         worker.collect();
         worker.deliver();
         worker.deliver();
         assertThat(puts.get()).isEqualTo(2);
-        var attempts = AttemptOutput.read(jdbc, id);
+        List<AttemptOutput> attempts = outputs.listOutputs(id);
         assertThat(attempts.getFirst().files().getFirst().incomplete()).isTrue();
         assertThat(attempts.getLast().files().getFirst().incomplete()).isFalse();
         http.perform(get(path(1, first))).andExpect(status().isForbidden());
@@ -141,6 +168,7 @@ class FileDeliveryTests {
     }
 
     @Test
+    @DisplayName("拒绝错误对象位置和损坏内容，过期清理保护源码")
     void aWrongLocationCannotReadOrDeleteSourceAndCorruptBytesAreNeverServed() throws Exception {
         Path file = staged(2, "ARTIFACT", "报表");
         worker.collect();
@@ -161,6 +189,7 @@ class FileDeliveryTests {
     }
 
     @Test
+    @DisplayName("只有确认原卷缺失且远端无对象才标记丢失")
     void onlyTheMountedOriginalVolumeAndConfirmedAbsenceCanEstablishLoss() throws Exception {
         Path file = staged(2, "ARTIFACT", "保留程序结果");
         worker.collect();
@@ -181,10 +210,11 @@ class FileDeliveryTests {
     }
 
     private String statusOfFile() {
-        return AttemptOutput.read(jdbc, id).getFirst().files().getFirst().status();
+        return outputs.listOutputs(id).getFirst().files().getFirst().status();
     }
 
     @Test
+    @DisplayName("保留期从尝试结束起计算且恢复不能延长有效期")
     void expiryStartsAtFinishAndCannotBeExtendedByRecovery() throws Exception {
         Path log = staged(1, "STDOUT", "日志");
         Path report = staged(2, "ARTIFACT", "报表");
@@ -212,6 +242,6 @@ class FileDeliveryTests {
         assertThat(pending).doesNotExist();
         assertThat(objects).isEmpty();
         assertThat(puts.get()).isEqualTo(2);
-        assertThat(AttemptOutput.read(jdbc, id)).hasSize(3);
+        assertThat(outputs.listOutputs(id)).hasSize(3);
     }
 }

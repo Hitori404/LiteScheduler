@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.program.mapper.ProgramMapper">
+    <select id="findReady" resultType="com.xq.litescheduler.program.mapper.ProgramMapper$Source">
+        SELECT request_id, file_name, entry_point, size_bytes, sha256, bucket, object_key
+        FROM program_resource WHERE resource_id = #{resourceId} AND status = 'READY'
+    </select>
+    <select id="find" resultType="com.xq.litescheduler.program.mapper.ProgramMapper$Registration">
+        SELECT file_name, size_bytes, sha256, bucket, object_key, verification_version
+        FROM program_resource WHERE request_id = #{requestId}
+    </select>
+    <insert id="reserve">
+        INSERT INTO program_resource
+            (request_id, file_name, entry_point, size_bytes, sha256, bucket, object_key, created_at)
+        VALUES (#{script.requestId}, #{script.fileName}, #{script.fileName}, #{script.sizeBytes}, #{script.sha256},
+                #{bucket}, #{key}, #{createdAt})
+    </insert>
+    <update id="markReady">
+        UPDATE program_resource
+        SET status = 'READY', failure_reason = NULL, verification_version = verification_version + 1
+        WHERE request_id = #{requestId}
+    </update>
+    <!-- 另一个节点可能在本次校验期间完成修复，迟到的失败不得覆盖它。 -->
+    <update id="markFailed">
+        UPDATE program_resource SET status = 'FAILED', failure_reason = #{reason}
+        WHERE request_id = #{requestId} AND verification_version = #{version}
+          AND (status &lt;> 'READY' OR #{confirmed})
+    </update>
+    <select id="getResource" resultType="com.xq.litescheduler.program.vo.ProgramResourceVO">
+        SELECT resource_id, file_name, entry_point, size_bytes, status, failure_reason
+        FROM program_resource WHERE request_id = #{requestId}
+    </select>
+</mapper>

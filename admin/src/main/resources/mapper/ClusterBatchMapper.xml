@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.admin.batch.mapper.ClusterBatchMapper">
+    <!-- 后续节点与租约查询共用本次采样的数据库时钟。 -->
+    <select id="findBatch" resultType="com.xq.admin.batch.mapper.ClusterBatchMapper$Batch"
+            useCache="false" flushCache="true">
+        SELECT registered, cron_expression, first_fire_time, started_at, stopped_at,
+               cleaned_at IS NOT NULL AS cleaned, UTC_TIMESTAMP(6) AS sampled_at
+        FROM benchmark_batch WHERE batch_id = #{id}
+    </select>
+
+    <!-- 分片条件放在连接谓词中，保留没有有效分片的活跃节点。 -->
+    <select id="listShards" resultType="com.xq.admin.batch.mapper.ClusterBatchMapper$NodeShards"
+            useCache="false" flushCache="true">
+        SELECT n.node_id, COUNT(s.shard_id) AS shard_count
+        FROM scheduler_node n LEFT JOIN scheduler_shard s
+          ON s.owner_id = n.node_id AND s.lease_until > #{sampledAt} AND s.handing_over = FALSE
+        WHERE n.heartbeat_at > #{heartbeatCutoff} GROUP BY n.node_id ORDER BY n.node_id
+    </select>
+
+    <!-- 关联记录存在而计划丢失时，必须保留空的启用状态以阻止清理。 -->
+    <select id="listJobs" resultType="com.xq.admin.batch.mapper.ClusterBatchMapper$Job"
+            useCache="false" flushCache="true">
+        SELECT b.job_id, j.enabled FROM benchmark_job b LEFT JOIN scheduler_job j USING(job_id)
+        WHERE b.batch_id = #{id} ORDER BY b.job_id
+    </select>
+
+    <!-- 执行处于等待状态时可能还没有对应尝试。 -->
+    <select id="listExecutions" resultType="com.xq.admin.batch.mapper.ClusterBatchMapper$Execution"
+            useCache="false" flushCache="true">
+        SELECT e.job_id, e.scheduled_time, e.status, e.current_attempt, a.finished_at
+        FROM benchmark_job b JOIN job_execution e ON e.job_id = b.job_id
+        LEFT JOIN job_attempt a ON a.execution_id = e.execution_id AND a.attempt_no = e.current_attempt
+        WHERE b.batch_id = #{id}
+    </select>
+
+    <!-- 未完成尝试独立统计，避免仅按执行状态误判为可清理。 -->
+    <select id="countAttempts" resultType="com.xq.admin.batch.mapper.ClusterBatchMapper$Attempts"
+            useCache="false" flushCache="true">
+        SELECT COUNT(*) AS total, COUNT(*) - COUNT(a.finished_at) AS active
+        FROM benchmark_job b JOIN job_execution e ON e.job_id = b.job_id JOIN job_attempt a ON a.execution_id = e.execution_id
+        WHERE b.batch_id = #{id}
+    </select>
+
+    <!-- 每一次投递都须确认，不能用后一次确认覆盖此前未知的投递。 -->
+    <select id="countMessages" resultType="com.xq.admin.batch.mapper.ClusterBatchMapper$Messages"
+            useCache="false" flushCache="true">
+        SELECT COUNT(*) AS total,
+               COUNT(CASE WHEN o.status = 'SENT' AND o.attempt_no = 1 THEN 1 END) AS sent,
+               COUNT(CASE WHEN o.status &lt;> 'SENT'
+                 OR NOT EXISTS (SELECT 1 FROM benchmark_delivery d WHERE d.message_id = o.message_id)
+                 OR EXISTS (SELECT 1 FROM benchmark_delivery d WHERE d.message_id = o.message_id AND d.acked_at IS NULL)
+               THEN 1 END) AS pending
+        FROM benchmark_job b JOIN job_execution e ON e.job_id = b.job_id JOIN job_outbox o ON o.execution_id = e.execution_id
+        WHERE b.batch_id = #{id}
+    </select>
+</mapper>

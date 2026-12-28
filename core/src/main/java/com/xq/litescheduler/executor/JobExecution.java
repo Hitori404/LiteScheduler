@@ -15,10 +15,19 @@ import java.util.UUID;
  */
 public record JobExecution(long jobId, String jobName, Instant scheduledTime, Long resourceId, String programArguments,
                            UUID stageId) {
+    /** 创建尚未分配输出目录的调度快照。 */
     public JobExecution(long jobId, String jobName, Instant scheduledTime, Long resourceId, String programArguments) {
         this(jobId, jobName, scheduledTime, resourceId, programArguments, null);
     }
+
+    /** 兼容没有程序资源的模拟任务。 */
     public JobExecution(long jobId, String jobName, Instant scheduledTime) {
         this(jobId, jobName, scheduledTime, null, null);
+    }
+
+    /** 避免记录调用参数和内部暂存标识。 */
+    @Override
+    public String toString() {
+        return "JobExecution[jobId=" + jobId + ", scheduledTime=" + scheduledTime + ", resourceId=" + resourceId + "]";
     }
 }

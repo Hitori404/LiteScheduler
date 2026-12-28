@@ -1,5 +1,6 @@
 package com.xq.litescheduler.messaging;
 
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.amqp.core.Message;
@@ -24,14 +25,15 @@ class PublisherConfirmTests {
      * @param timeoutMillis 当前用例的确认时限
      * @return 待测试的发送组件
      */
-    private RabbitMessageSender CreateSender(RabbitTemplate rabbitTemplate, int timeoutMillis) {
+    private RabbitMessageSender createSender(RabbitTemplate rabbitTemplate, int timeoutMillis) {
         return new RabbitMessageSender(rabbitTemplate, new ObjectMapper(), "test", timeoutMillis);
     }
 
     /** 已经收到退回但确认丢失时，不必等满 10 秒确认时限。无入参，无返回值。 */
     @Test
     @Timeout(3)
-    void ReturnWithoutConfirmIsStillUnroutable() throws InterruptedException {
+    @DisplayName("收到路由退回时无需等待丢失的发布确认")
+    void returnWithoutConfirmIsStillUnroutable() throws InterruptedException {
         RabbitTemplate rabbitTemplate = new RabbitTemplate() {
             /** 模拟退回且没有确认。入参依次为交换机、路由键、消息及关联数据，无返回值。 */
             @Override
@@ -39,14 +41,15 @@ class PublisherConfirmTests {
                 correlation.setReturned(new ReturnedMessage(outgoing, 312, "NO_ROUTE", exchange, routingKey));
             }
         };
-        RabbitMessageSender sender = CreateSender(rabbitTemplate, 10000);
-        assertThat(sender.Publish(message).orElseThrow().unroutable()).isTrue();
+        RabbitMessageSender sender = createSender(rabbitTemplate, 10000);
+        assertThat(sender.publish(message).orElseThrow().unroutable()).isTrue();
     }
 
     /** 等待超时后返回失败，迟到确认没有新的回写入口。无入参，无返回值。 */
     @Test
-    void TimeoutIsFinalEvenWhenConfirmArrivesLater() throws InterruptedException {
-        var rabbitTemplate = new RabbitTemplate() {
+    @DisplayName("等待确认超时后迟到的成功确认不改变失败结果")
+    void timeoutIsFinalEvenWhenConfirmArrivesLater() throws InterruptedException {
+        class PendingRabbitTemplate extends RabbitTemplate {
             private CorrelationData pending;
 
             /** 暂存关联数据。入参依次为交换机、路由键、消息及关联数据，无返回值。 */
@@ -54,9 +57,10 @@ class PublisherConfirmTests {
             public void send(String exchange, String routingKey, Message outgoing, CorrelationData correlation) {
                 pending = correlation;
             }
-        };
-        RabbitMessageSender sender = CreateSender(rabbitTemplate, 5);
-        PublishFailure failure = sender.Publish(message).orElseThrow();
+        }
+        PendingRabbitTemplate rabbitTemplate = new PendingRabbitTemplate();
+        RabbitMessageSender sender = createSender(rabbitTemplate, 5);
+        PublishFailure failure = sender.publish(message).orElseThrow();
         rabbitTemplate.pending.getFuture().complete(new CorrelationData.Confirm(true, null));
         assertThat(failure.reason()).contains("超时");
         assertThat(failure.unroutable()).isFalse();
@@ -64,7 +68,8 @@ class PublisherConfirmTests {
 
     /** Broker 拒绝消息且未提供具体原因时仍须重发。无入参，无返回值。 */
     @Test
-    void NegativeConfirmIsFailure() throws InterruptedException {
+    @DisplayName("消息代理拒绝发布且无详细原因时仍记录失败")
+    void negativeConfirmIsFailure() throws InterruptedException {
         RabbitTemplate rabbitTemplate = new RabbitTemplate() {
             /** 模拟拒绝发布。入参依次为交换机、路由键、消息及关联数据，无返回值。 */
             @Override
@@ -72,20 +77,21 @@ class PublisherConfirmTests {
                 correlation.getFuture().complete(new CorrelationData.Confirm(false, null));
             }
         };
-        RabbitMessageSender sender = CreateSender(rabbitTemplate, 5);
-        assertThat(sender.Publish(message).orElseThrow().reason()).contains("NACK");
+        RabbitMessageSender sender = createSender(rabbitTemplate, 5);
+        assertThat(sender.publish(message).orElseThrow().reason()).contains("NACK");
     }
 
     /** 禁止在无法识别退回消息的配置下分发，避免把退回当成功。无入参，无返回值。 */
     @Test
-    void RejectDisabledPublisherReturns() {
+    @DisplayName("未开启退回通知时拒绝启动分发器")
+    void rejectDisabledPublisherReturns() {
         CachingConnectionFactory connectionFactory = new CachingConnectionFactory();
         connectionFactory.setPublisherConfirmType(CachingConnectionFactory.ConfirmType.CORRELATED);
         RabbitTemplate rabbitTemplate = new RabbitTemplate(connectionFactory);
         rabbitTemplate.setMandatory(true);
-        RabbitMessageSender sender = CreateSender(rabbitTemplate, 3000);
+        RabbitMessageSender sender = createSender(rabbitTemplate, 3000);
         try {
-            sender.CheckConfiguration();
+            sender.checkConfiguration();
             fail("禁用 publisher-returns 时不能启动分发器");
         } catch (IllegalStateException exception) {
             assertThat(exception).hasMessageContaining("publisher-returns");

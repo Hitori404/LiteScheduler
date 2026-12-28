@@ -1,20 +1,20 @@
 package com.xq.litescheduler.scheduler;
 
+import com.xq.litescheduler.common.TraceContext;
+import org.slf4j.MDC;
+
 import com.xq.litescheduler.executor.JobExecution;
-import com.xq.litescheduler.job.JobDefinition;
 import com.xq.litescheduler.job.ScheduleTime;
 import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardLease;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.xq.litescheduler.scheduler.bo.DueJob;
+import com.xq.litescheduler.scheduler.convert.ScheduledJobConverter;
+import com.xq.litescheduler.scheduler.mapper.SchedulerMapper;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.jdbc.core.RowMapper;
-import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -25,31 +25,34 @@ import java.util.Optional;
  * 按 MySQL 时间分页扫描到期计划，用上海时间解释 Cron，逐条提交调度事务。
  */
 @Component
+@Slf4j
 public class MySqlJobScheduler {
 
-    private static final Logger logger = LoggerFactory.getLogger(MySqlJobScheduler.class);
     private final ClusterLeases leases;
     private final ScheduleTime scheduleTime;
 
-    private final JdbcClient jdbcClient;
+    private final SchedulerMapper mapper;
+    private final ScheduledJobConverter converter;
     private final JobClaimTransaction jobClaimTransaction;
     private final int batchSize;
 
     /**
      * 设置计划查询和抢占依赖。
      *
-     * @param jdbcClient 读取数据库时间和计划的 JDBC 客户端
+     * @param mapper 读取到期计划并核对表结构
+     * @param converter 将计划时间和分片授权转换为可抢占的快照
      * @param jobClaimTransaction 单条计划的事务写入器
      * @param leases 当前节点可处理的分片
      * @param scheduleTime 上海 Cron 和数据库时钟
      * @param batchSize 每页最多读取的计划数
      */
-    public MySqlJobScheduler(JdbcClient jdbcClient, JobClaimTransaction jobClaimTransaction,
-                             ClusterLeases leases, ScheduleTime scheduleTime,
+    public MySqlJobScheduler(SchedulerMapper mapper, ScheduledJobConverter converter,
+                             JobClaimTransaction jobClaimTransaction, ClusterLeases leases, ScheduleTime scheduleTime,
                              @Value("${litescheduler.scheduler.batch-size}") int batchSize) {
         this.leases = leases;
         this.scheduleTime = scheduleTime;
-        this.jdbcClient = jdbcClient;
+        this.mapper = mapper;
+        this.converter = converter;
         this.jobClaimTransaction = jobClaimTransaction;
         this.batchSize = batchSize;
     }
@@ -57,51 +60,43 @@ public class MySqlJobScheduler {
     /**
      * 启动时验证分页大小、数据库连接及调度所需的表和列。无入参，无返回值。
      */
-    public void CheckConfiguration() {
+    public void checkConfiguration() {
         if (batchSize <= 0) {
             throw new IllegalArgumentException("litescheduler.scheduler.batch-size 必须大于 0");
         }
-        jdbcClient.sql("""
-                SELECT job_id, job_name, cron_expression, next_fire_time, enabled, version, shard_id
-                FROM scheduler_job LIMIT 0
-                """).query().listOfRows();
-        jdbcClient.sql("""
-                SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, created_at, shard_id, next_retry_time
-                FROM job_execution LIMIT 0
-                """).query().listOfRows();
-        jdbcClient.sql("""
-                SELECT message_id, execution_id, attempt_no, status, created_at
-                FROM job_outbox LIMIT 0
-                """).query().listOfRows();
+        mapper.checkJobColumns();
+        mapper.checkExecutionColumns();
+        mapper.checkOutboxColumns();
     }
 
     /**
      * 固定本轮截止时间，逐页处理到期计划。单条失败留到下一轮重试。无入参，无返回值。
      */
     @Scheduled(fixedDelayString = "${litescheduler.scheduler.fixed-delay-ms}")
-    public void ScanDueJobs() {
-        LocalDateTime deadline = scheduleTime.Now();
+    public void scanDueJobs() {
+        LocalDateTime deadline = scheduleTime.now();
         // 分片之间独立翻页。没有授权时不读取计划。
-        for (ShardLease shard : leases.Owned()) {
-            ScanShard(shard, deadline);
+        for (ShardLease shard : leases.owned()) {
+            scanShard(shard, deadline);
         }
     }
 
     /** 只扫描给定分片任期内、指定 UTC 截止时间之前到期的计划。 */
-    private void ScanShard(ShardLease shard, LocalDateTime deadline) {
+    private void scanShard(ShardLease shard, LocalDateTime deadline) {
         ScheduledJob cursor = null;
         // 按本轮固定截止时间翻页，避免扫描过程中不断加入新到期的计划。
         while (true) {
-            List<ScheduledJob> scheduledJobs = FindDueJobs(shard, batchSize, deadline, cursor);
+            List<ScheduledJob> scheduledJobs = findDueJobs(shard, batchSize, deadline, cursor);
             // 每条计划单独提交，某条失败时继续处理同一页的其他任务。
             for (ScheduledJob scheduledJob : scheduledJobs) {
-                try {
-                    TryClaim(scheduledJob);
+                try (TraceContext scope = TraceContext.open()) {
+                    MDC.put("jobId", Long.toString(scheduledJob.jobDefinition().jobId()));
+                    tryClaim(scheduledJob);
                 } catch (IllegalArgumentException exception) {
-                    logger.warn("计划参数无效，jobId={}，原因={}",
+                    log.warn("计划参数无效，jobId={}，原因={}",
                             scheduledJob.jobDefinition().jobId(), exception.getMessage());
                 } catch (RuntimeException exception) {
-                    logger.error("调度失败，jobId={}，原计划时间={}",
+                    log.error("调度失败，jobId={}，原计划时间={}",
                             scheduledJob.jobDefinition().jobId(), scheduledJob.nextFireTime(), exception);
                 }
             }
@@ -118,15 +113,15 @@ public class MySqlJobScheduler {
      * @param batchSize 最多读取的计划数，必须为正整数
      * @return 按分片、原计划时间和任务编号升序排列的快照
      */
-    public List<ScheduledJob> FindDueJobs(int batchSize) {
+    public List<ScheduledJob> findDueJobs(int batchSize) {
         if (batchSize <= 0) {
             throw new IllegalArgumentException("batchSize 必须大于 0");
         }
-        LocalDateTime deadline = scheduleTime.Now();
+        LocalDateTime deadline = scheduleTime.now();
         List<ScheduledJob> jobs = new ArrayList<>();
         // 每个分片只补足本次请求尚未拿到的条数。
-        for (ShardLease shard : leases.Owned()) {
-            jobs.addAll(FindDueJobs(shard, batchSize - jobs.size(), deadline, null));
+        for (ShardLease shard : leases.owned()) {
+            jobs.addAll(findDueJobs(shard, batchSize - jobs.size(), deadline, null));
             if (jobs.size() == batchSize) {
                 break;
             }
@@ -143,49 +138,19 @@ public class MySqlJobScheduler {
      * @param cursor 上一页最后一条计划，首页传 null
      * @return 本页的计划快照，没有匹配的计划时为空列表
      */
-    private List<ScheduledJob> FindDueJobs(ShardLease shard, int batchSize, LocalDateTime deadline, ScheduledJob cursor) {
-        String sql = """
-                SELECT job_id, job_name, cron_expression, next_fire_time, version
-                FROM scheduler_job
-                WHERE shard_id = :shardId AND enabled = TRUE AND next_fire_time <= :deadline
-                  AND EXISTS (SELECT 1 FROM scheduler_shard WHERE shard_id = :shardId
-                              AND owner_id = :owner AND epoch = :epoch AND NOT handing_over
-                              AND lease_until > UTC_TIMESTAMP(6))
-                """;
+    private List<ScheduledJob> findDueJobs(ShardLease shard, int batchSize, LocalDateTime deadline, ScheduledJob cursor) {
+        LocalDateTime cursorTime = null;
+        Long cursorId = null;
         if (cursor != null) {
-            sql += """
-                    AND (next_fire_time > :cursorTime
-                         OR (next_fire_time = :cursorTime AND job_id > :cursorId))
-                    """;
+            cursorTime = LocalDateTime.ofInstant(cursor.nextFireTime(), ZoneOffset.UTC);
+            cursorId = cursor.jobDefinition().jobId();
         }
-        sql += "ORDER BY next_fire_time, job_id LIMIT :batchSize";
-        JdbcClient.StatementSpec query = jdbcClient.sql(sql)
-                .param("shardId", shard.shardId())
-                .param("owner", shard.ownerId())
-                .param("epoch", shard.epoch())
-                .param("deadline", deadline)
-                .param("batchSize", batchSize);
-        if (cursor != null) {
-            query.param("cursorTime", LocalDateTime.ofInstant(cursor.nextFireTime(), ZoneOffset.UTC));
-            query.param("cursorId", cursor.jobDefinition().jobId());
+        List<DueJob> rows = mapper.listDueJobs(shard, batchSize, deadline, cursorTime, cursorId);
+        List<ScheduledJob> jobs = new ArrayList<>(rows.size());
+        for (DueJob row : rows) {
+            jobs.add(converter.toScheduledJob(row, shard));
         }
-        return query.query(new RowMapper<ScheduledJob>() {
-            /**
-             * 将 MySQL 的 UTC 日期时间和任务字段还原为计划快照。
-             *
-             * @param resultSet 当前计划所在的数据行
-             * @param rowNumber 当前行号
-             * @return 当前计划的快照
-             */
-            @Override
-            public ScheduledJob mapRow(ResultSet resultSet, int rowNumber) throws SQLException {
-                JobDefinition jobDefinition = new JobDefinition(resultSet.getLong("job_id"),
-                        resultSet.getString("job_name"), resultSet.getString("cron_expression"));
-                LocalDateTime nextFireTime = resultSet.getObject("next_fire_time", LocalDateTime.class);
-                return new ScheduledJob(jobDefinition, nextFireTime.toInstant(ZoneOffset.UTC),
-                        resultSet.getLong("version"), shard);
-            }
-        }).list();
+        return jobs;
     }
 
     /**
@@ -194,8 +159,8 @@ public class MySqlJobScheduler {
      * @param scheduledJob 未修改的计划快照
      * @return 提交成功时返回本次执行信息，未抢到时返回 {@code Optional.empty()}
      */
-    public Optional<JobExecution> TryClaim(ScheduledJob scheduledJob) {
-        LocalDateTime nextFireTime = scheduleTime.Next(scheduledJob.jobDefinition().cronExpression());
-        return jobClaimTransaction.Claim(scheduledJob, nextFireTime);
+    public Optional<JobExecution> tryClaim(ScheduledJob scheduledJob) {
+        LocalDateTime nextFireTime = scheduleTime.next(scheduledJob.jobDefinition().cronExpression());
+        return jobClaimTransaction.claim(scheduledJob, nextFireTime);
     }
 }

@@ -1,74 +1,66 @@
 package com.xq.litescheduler.controller;
 
+import com.xq.litescheduler.execution.BusinessRetry;
 import com.xq.litescheduler.executor.ExecutionTransaction;
 import com.xq.litescheduler.leader.ClusterLeases;
 import com.xq.litescheduler.leader.ShardLease;
 import com.xq.litescheduler.messaging.AttemptOutbox;
-import org.springframework.jdbc.core.simple.JdbcClient;
+import com.xq.litescheduler.controller.mapper.RecoveryMapper;
+import com.xq.litescheduler.controller.mapper.RecoveryMapper.LockedExecution;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Optional;
+import java.util.OptionalInt;
+
 /** 每条恢复记录独立提交，统一按分片、执行、尝试的顺序加锁。 */
 @Component
+@RequiredArgsConstructor
 public class RecoveryTransaction {
 
-    private final JdbcClient jdbcClient;
+    private final RecoveryMapper mapper;
     private final ClusterLeases leases;
     private final ExecutionTransaction executor;
     private final AttemptOutbox outbox;
 
-    /** JDBC 更新执行，集群租约校验授权，执行事务记录超时结果，消息表接收新尝试。 */
-    public RecoveryTransaction(JdbcClient jdbcClient, ClusterLeases leases, ExecutionTransaction executor,
-                               AttemptOutbox outbox) {
-        this.outbox = outbox;
-        this.jdbcClient = jdbcClient;
-        this.leases = leases;
-        this.executor = executor;
-    }
-
     /** 按分片授权 shard 和扫描快照 candidate 结束过期尝试。被占用或已变化时返回 false。 */
-    @Transactional(isolation = Isolation.READ_COMMITTED)
-    public boolean Timeout(ShardLease shard, RecoveryCandidate candidate) {
-        if (!LockExecution(shard, candidate, "RUNNING")) {
+    @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
+    public boolean timeout(ShardLease shard, RecoveryCandidate candidate) {
+        Optional<LockedExecution> current = lockExecution(shard, candidate);
+        if (current.isEmpty() || !"RUNNING".equals(current.get().status())) {
             return false;
         }
-        boolean unfinished = jdbcClient.sql("""
-                SELECT finished_at IS NULL AND shard_id = ? FROM job_attempt
-                WHERE execution_id = ? AND attempt_no = ? FOR UPDATE SKIP LOCKED
-                """).params(shard.shardId(), candidate.executionId(), candidate.attemptNo())
-                .query(Boolean.class).optional().orElse(false);
-        return unfinished && executor.Timeout(candidate.executionId(), candidate.attemptNo());
+        boolean unfinished = mapper.lockUnfinished(shard, candidate).orElse(false);
+        return unfinished && executor.timeout(candidate.executionId(), candidate.attemptNo());
     }
 
     /** 按分片授权 shard 和扫描快照 candidate 安排重试。取消、未到期或失去授权返回 false，插入失败回滚。 */
-    @Transactional(isolation = Isolation.READ_COMMITTED)
-    public boolean Retry(ShardLease shard, RecoveryCandidate candidate) {
-        if (!LockExecution(shard, candidate, "RETRY_WAIT")) {
+    @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
+    public boolean retry(ShardLease shard, RecoveryCandidate candidate) {
+        Optional<LockedExecution> current = lockExecution(shard, candidate);
+        if (current.isEmpty()) {
             return false;
         }
-        int updated = jdbcClient.sql("""
-                UPDATE job_execution SET status = 'WAITING', current_attempt = current_attempt + 1,
-                                         next_retry_time = NULL
-                WHERE execution_id = ? AND shard_id = ? AND status = 'RETRY_WAIT'
-                  AND current_attempt = ? AND current_attempt < max_attempts AND next_retry_time <= UTC_TIMESTAMP(6)
-                """).params(candidate.executionId(), shard.shardId(), candidate.attemptNo()).update();
+        OptionalInt next = BusinessRetry.nextAttempt(current.get().status(), candidate.attemptNo(),
+                current.get().nextRetryTime(), current.get().maxAttempts());
+        if (next.isEmpty()) {
+            return false;
+        }
+        int updated = mapper.advanceRetry(candidate.executionId(), next.getAsInt());
         if (updated == 0) {
             return false;
         }
-        outbox.Enqueue(candidate.executionId(), candidate.attemptNo() + 1);
+        outbox.enqueue(candidate.executionId(), next.getAsInt());
         return true;
     }
 
-    /** 先共享锁定分片，再独占执行行，核实扫描的执行、尝试号和目标状态。 */
-    private boolean LockExecution(ShardLease shard, RecoveryCandidate candidate, String status) {
-        if (!leases.LockValid(shard)) {
-            return false;
+    /** 先核对分片任期，再独占仍指向扫描时尝试号的执行行，读取最新状态。 */
+    private Optional<LockedExecution> lockExecution(ShardLease shard, RecoveryCandidate candidate) {
+        if (!leases.lockValid(shard)) {
+            return Optional.empty();
         }
-        return jdbcClient.sql("""
-                SELECT shard_id = ? AND status = ? AND current_attempt = ?
-                FROM job_execution WHERE execution_id = ? FOR UPDATE SKIP LOCKED
-                """).params(shard.shardId(), status, candidate.attemptNo(), candidate.executionId())
-                .query(Boolean.class).optional().orElse(false);
+        return mapper.lockExecution(shard, candidate);
     }
 }

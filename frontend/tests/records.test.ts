@@ -11,6 +11,7 @@ import Failures from '@/views/records/Failures.vue'
 const original = axios.defaults.adapter
 enableAutoUnmount(afterEach)
 afterEach(() => {
+  vi.useRealTimers()
   axios.defaults.adapter = original
   document.body.replaceChildren()
 })
@@ -24,7 +25,7 @@ const page = <T>(items: T[]) => ({ items, total: items.length, size: 20, page: 1
 async function visit(path: string, respond: (url: URL, method: string, body?: string) => unknown, writable = true) {
   axios.defaults.adapter = async config => {
     const url = new URL(axios.getUri(config), location.href)
-    const data = url.pathname === '/api/cluster' ? { writable } :
+    const data = url.pathname === '/api/cluster/writable' ? { writable } :
       await respond(url, config.method!, config.data)
     const status = data instanceof Error ? Number(data.name) : 200
     const response = { data: JSON.stringify(data instanceof Error ? { detail: data.message } : data),
@@ -141,6 +142,100 @@ it('包含压测的单计划历史用末项编号翻页，空页可回退且不�
   expect(view.text()).toContain('旧名称')
 })
 
+const jobHistory = '/executions?jobId=52&includeBenchmarks=true'
+const schedulerHistory = '/api/scheduler/jobs/52/executions'
+const adminHistory = '/api/jobs/52/executions'
+
+it('新增执行后第二页遇到 503，回退、恢复轮询和往返翻页都沿用原游标', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const requests: string[] = []
+  let available = true
+  const rows = Array.from({ length: 100 }, (_, i) => ({ ...execution, executionId: String(100 - i) }))
+  const view = await visit(jobHistory, ({ pathname, searchParams: q }) => {
+    requests.push(pathname)
+    if (pathname === schedulerHistory && !available) return Object.assign(new Error('未就绪'), { name: '503' })
+    if (pathname === '/api/executions') {
+      const offset = (Number(q.get('page')) - 1) * 20
+      return { items: rows.slice(offset, offset + 20), total: rows.length }
+    }
+    const before = Number(q.get('beforeExecutionId') || Infinity)
+    return rows.filter(row => Number(row.executionId) < before).slice(0, Number(q.get('limit')))
+  })
+  const ids = () => view.findAll('td.record-id').map(cell => cell.text())
+  expect(ids().at(-1)).toBe('81')
+  rows.unshift({ ...execution, executionId: '101' })
+  available = false
+  await click('下一页')
+  const secondPage = Array.from({ length: 20 }, (_, i) => String(80 - i))
+  expect(ids()).toEqual(secondPage)
+  expect(requests).toEqual([schedulerHistory, schedulerHistory, adminHistory])
+  available = true
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(requests.at(-1)).toBe(schedulerHistory)
+  expect(ids()).toEqual(secondPage)
+  await click('下一页')
+  expect(ids()[0]).toBe('60')
+  available = false
+  await click('上一页')
+  expect(requests.at(-1)).toBe(adminHistory)
+  expect(ids()).toEqual(secondPage)
+  await click('上一页')
+  expect(ids()[0]).toBe('101')
+})
+
+it('离线时管理服务从首页开始按游标翻页，保留长编号且不查询总数', async () => {
+  const requests: string[] = []
+  const view = await visit(jobHistory, ({ pathname, searchParams: q }) => {
+    requests.push(pathname)
+    if (pathname === schedulerHistory) return Object.assign(new Error('未就绪'), { name: '503' })
+    if (pathname !== adminHistory || q.get('limit') !== '20') return page([])
+    if (q.has('beforeExecutionId')) return q.get('beforeExecutionId') === execution.executionId ? [] : [execution]
+    return Array.from({ length: 20 }, (_, i) => ({
+      ...execution, executionId: String(BigInt(execution.executionId) + BigInt(19 - i))
+    }))
+  }, false)
+  expect(view.text()).toContain(execution.executionId)
+  expect(view.text()).not.toContain('共 20 条')
+  requests.length = 0
+  await click('下一页')
+  expect(requests).toEqual([adminHistory])
+  expect(view.text()).toContain('无匹配记录')
+})
+
+it.each(['400', '404'])('单计划历史出现 %s 时保留错误且不切换查询来源', async status => {
+  const requests: string[] = []
+  const view = await visit(jobHistory, ({ pathname }) => {
+    requests.push(pathname)
+    return Object.assign(new Error('查询失败 ' + status), { name: status })
+  })
+  expect(view.get('[role="alert"]').text()).toContain('查询失败 ' + status)
+  expect(requests).toEqual([schedulerHistory])
+})
+
+it('增加时间筛选后改走通用查询，已中止的单计划请求收到 503 不再回退', async () => {
+  let finish!: () => void
+  const view = await visit(jobHistory, ({ pathname, searchParams: q }) => {
+    if (pathname === schedulerHistory) return new Promise(resolve => {
+      finish = () => resolve(Object.assign(new Error('未就绪'), { name: '503' }))
+    })
+    return pathname === '/api/executions' && q.get('jobId') === '52' && q.get('from') === '2026-12-20T16:00:00.000Z'
+      ? page([execution]) : page([])
+  })
+  await view.get('input[aria-label="触发起始时间"]').setValue('2026-12-21T00:00')
+  await view.get('form').trigger('submit')
+  await flushPromises()
+  expect(view.text()).toContain('共 1 条')
+  const request = vi.spyOn(axios, 'request')
+  try {
+    finish()
+    await flushPromises()
+    expect(request).not.toHaveBeenCalled()
+    expect(view.text()).toContain(execution.executionId)
+  } finally {
+    request.mockRestore()
+  }
+})
+
 it('深链打开执行详情，按当前尝试定位消息，发布确认与领取结果独立显示', async () => {
   const queued = { ...execution, executionId: '42', status: 'WAITING', currentAttempt: 2 }
   const view = await visit('/executions?executionId=42', ({ pathname, searchParams: q }) => {
@@ -162,6 +257,21 @@ it('深链打开执行详情，按当前尝试定位消息，发布确认与领�
   expect(view.text()).not.toContain('执行成功')
   await click('返回执行详情')
   expect(document.body.textContent).toContain('打印失败')
+})
+
+it('重试操作依据返回的等待状态和下次重试时间，缺少时间时仍可取消', async () => {
+  const pending = { ...execution, status: 'RETRY_WAIT' }
+  const view = await visit('/failures', () => page([
+    pending,
+    { ...pending, executionId: '53', currentAttempt: 2, nextRetryTime: '2026-12-20T16:03:00Z' },
+    { ...pending, executionId: '54', currentAttempt: 2, maxAttempts: 2, nextRetryTime: '2026-12-20T16:03:00Z' },
+  ]))
+  const [incomplete, eligible, exhausted] = view.findAll('tbody tr')
+  expect(incomplete.text()).not.toContain('立即重试')
+  expect(incomplete.text()).toContain('取消重试')
+  expect(eligible.text()).toContain('立即重试')
+  expect(exhausted.text()).not.toContain('立即重试')
+  expect(exhausted.text()).toContain('取消重试')
 })
 
 it('立即重试仅提交确认时的尝试号一次，状态冲突后重读，最终失败只读', async () => {

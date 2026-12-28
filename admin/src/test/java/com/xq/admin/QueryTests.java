@@ -1,6 +1,7 @@
 package com.xq.admin;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -10,13 +11,21 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+/** 在独立内存库验证控制台对外查询协议及过滤、排序语义。 */
 @SpringBootTest(properties = "spring.datasource.url=jdbc:h2:mem:queries;MODE=MySQL")
 @AutoConfigureMockMvc
 class QueryTests {
-    @Autowired MockMvc http;
-    @Autowired JdbcClient jdbc;
+    private final MockMvc http;
+    private final JdbcClient jdbc;
+
+    @Autowired
+    QueryTests(MockMvc http, JdbcClient jdbc) {
+        this.http = http;
+        this.jdbc = jdbc;
+    }
 
     ResultActions read(String path) throws Exception {
         return http.perform(get(path).header("Host", "localhost:8090"));
@@ -45,8 +54,8 @@ class QueryTests {
                     (42, 1, 'FAILED', '打印失败', 'worker', '2026-12-20', '2026-12-20', 'secret'),
                     (42, 2, 'SUCCESS', NULL, 'worker', '2026-12-20', '2026-12-20', 'secret');
                 CREATE TABLE job_outbox (message_id BIGINT, execution_id BIGINT, attempt_no INT, status VARCHAR,
-                    failure_count BIGINT, last_error VARCHAR, created_at DATETIME, next_send_at DATETIME,
-                    sent_at DATETIME, claim_token VARCHAR);
+                    failure_count BIGINT, last_error VARCHAR, created_at DATETIME(6), next_send_at DATETIME(6),
+                    sent_at DATETIME(6), claim_token VARCHAR);
                 INSERT INTO job_outbox VALUES
                     (701, 42, 1, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret'),
                     (702, 42, 2, 'SENT', 0, NULL, '2026-12-20', NULL, '2026-12-20', 'secret');
@@ -63,16 +72,22 @@ class QueryTests {
     }
 
     @Test
+    @DisplayName("日志预览保留纯文本和过期状态，隐藏对象键及其他执行的文件")
     void historyKeepsPlainPreviewsAndHidesExpiredFilesAndKeys() throws Exception {
         jdbc.sql("""
                 UPDATE job_execution SET resource_id=7 WHERE execution_id=42;
-                INSERT INTO attempt_output VALUES (42,1,FALSE,NULL);
+                INSERT INTO attempt_output VALUES (42,1,FALSE,NULL), (42,2,TRUE,NULL);
                 INSERT INTO attempt_file VALUES
                   (42,1,'file-1','STDERR','stderr.log',80000,'<b>日志</b>',TRUE,'READY','2020-01-01','private'),
                   (42,1,'file-2','ARTIFACT','report.csv',15,NULL,FALSE,'PENDING','2099-01-01','private'),
                   (43,1,'wrong','STDERR','stderr.log',42,NULL,FALSE,'READY','2099-01-01','private')
                 """).update();
         read("/api/executions/42").andExpect(status().isOk())
+                .andExpect(jsonPath("$.outputs.length()").value(2))
+                .andExpect(jsonPath("$.outputs[1].attemptNo").value(2))
+                .andExpect(jsonPath("$.outputs[1].collecting").value(true))
+                .andExpect(jsonPath("$.outputs[1].files").isArray())
+                .andExpect(jsonPath("$.outputs[1].files").isEmpty())
                 .andExpect(jsonPath("$.outputs[0].files.length()").value(2))
                 .andExpect(jsonPath("$.outputs[0].files[0].preview").value("<b>日志</b>"))
                 .andExpect(jsonPath("$.outputs[0].files[0].truncated").value(true))
@@ -83,6 +98,7 @@ class QueryTests {
     }
 
     @Test
+    @DisplayName("按资源查询暂停计划，手动执行按受理时间展示原始参数与耗时")
     void pausedReferencesAndManualSnapshotsAreQueryableByResourceAndAcceptanceTime() throws Exception {
         jdbc.sql("""
                 UPDATE scheduler_job SET enabled=FALSE,resource_id=9007199254740993,
@@ -101,6 +117,13 @@ class QueryTests {
         String range = "?from=2026-12-20T16:00:00Z&to=2026-12-20T16:02:00Z";
         read("/api/executions" + range).andExpect(jsonPath("$.items[0].executionId").value(42))
                 .andExpect(jsonPath("$.items[0].triggerType").value("MANUAL"));
+        read("/api/jobs/1/executions?limit=1")
+                .andExpect(jsonPath("$[0].executionId").value(42))
+                .andExpect(jsonPath("$[0].triggerType").value("MANUAL"))
+                .andExpect(jsonPath("$[0].triggeredAt").value("2026-12-20T16:01:01.000012Z"))
+                .andExpect(jsonPath("$[0].executionMode").value("PYTHON"))
+                .andExpect(jsonPath("$[0].arguments[0]").value("旧"))
+                .andExpect(jsonPath("$[0].maxAttempts").value(3));
         read("/api/overview" + range + "&bucket=minute")
                 .andExpect(jsonPath("$.buckets[1].statusCounts.SUCCESS").value(1));
         read("/api/executions/42").andExpect(jsonPath("$.triggeredAt").value("2026-12-20T16:01:01.000012Z"))
@@ -115,6 +138,39 @@ class QueryTests {
     }
 
     @Test
+    @DisplayName("新执行插入后仍能用完整长整型游标续查历史")
+    void historyContinuesByExecutionIdWhenNewRowsArrive() throws Exception {
+        String history = "/api/jobs/1/executions?limit=1";
+        read(history).andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].executionId").value(42))
+                .andExpect(jsonPath("$[0].scheduledTime").value("2026-12-20T16:00:00Z"));
+        jdbc.sql("""
+                INSERT INTO job_execution
+                    (execution_id, job_id, job_name, scheduled_time, status, current_attempt, next_retry_time) VALUES
+                    (9007199254740993, 1, '新名称', '2026-12-19 16:00:00', 'WAITING', 1, NULL)
+                """).update();
+        read(history).andExpect(jsonPath("$[0].executionId").value(9007199254740993L));
+        read(history + "&beforeExecutionId=9007199254740993").andExpect(jsonPath("$[0].executionId").value(42));
+        read(history + "&beforeExecutionId=42").andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].executionId").value(41))
+                .andExpect(jsonPath("$[0].jobName").value("旧名称"))
+                .andExpect(jsonPath("$[0].nextRetryTime").value("2026-12-20T16:05:00.000000Z"));
+        read(history + "&beforeExecutionId=41").andExpect(jsonPath("$").isEmpty());
+    }
+
+    @Test
+    @DisplayName("历史校验页长和游标，区分空历史与计划不存在")
+    void historyValidatesLimitsAndDistinguishesEmptyFromMissingPlans() throws Exception {
+        read("/api/jobs/3/executions").andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
+        read("/api/jobs/99/executions").andExpect(status().isNotFound());
+        read("/api/jobs/0/executions").andExpect(status().isBadRequest());
+        read("/api/jobs/1/executions?limit=101").andExpect(status().isBadRequest());
+        read("/api/jobs/1/executions?limit=0").andExpect(status().isBadRequest());
+        read("/api/jobs/1/executions?beforeExecutionId=0").andExpect(status().isBadRequest());
+    }
+
+    @Test
+    @DisplayName("概览与执行明细按同一上海自然日的左闭右开范围筛选")
     void overviewAndDrilldownUseTheSameHalfOpenShanghaiDay() throws Exception {
         String range = "?from=2026-12-20T16:00:00Z&to=2026-12-20T16:02:00Z";
         read("/api/overview" + range + "&bucket=minute")
@@ -133,12 +189,15 @@ class QueryTests {
     }
 
     @Test
+    @DisplayName("按执行器和多个状态寻找尝试及消息，保留错误并隐藏凭证")
     void trackExecutionAcrossAttemptsAndMessagesWithoutExposingCredentials() throws Exception {
         read("/api/executions?status=SUCCESS&status=FAILED&executorId=worker")
                 .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
                 .andExpect(jsonPath("$.items[0].executionId").value(42))
                 .andExpect(jsonPath("$.items[0].lastError").value("打印失败"));
-        read("/api/executions/42").andExpect(jsonPath("$.attempts[0].messageId").value(701))
+        read("/api/executions/42").andExpect(jsonPath("$.executionId").value(42))
+                .andExpect(jsonPath("$.source").value("database"))
+                .andExpect(jsonPath("$.attempts[0].messageId").value(701))
                 .andExpect(jsonPath("$.attempts[1].executorId").value("worker"))
                 .andExpect(jsonPath("$.attempts[1].deliveryToken").doesNotExist());
         read("/api/messages?executionId=42&attemptNo=2&status=SENT")
@@ -148,6 +207,7 @@ class QueryTests {
     }
 
     @Test
+    @DisplayName("按文件名、长整型编号及原始请求查询脚本，不暴露存储元数据")
     void findProgramsByLiteralNameIdOrOriginalRequestWithoutExposingStorage() throws Exception {
         jdbc.sql("""
                 CREATE TABLE program_resource (resource_id BIGINT PRIMARY KEY, request_id VARCHAR,
@@ -183,6 +243,7 @@ class QueryTests {
     }
 
     @Test
+    @DisplayName("任务先过滤后分页，默认剔除压测计划并允许显式查询批次")
     void filtersBeforePagingAndExcludesRegisteredJobsByDefault() throws Exception {
         read("/api/jobs?page=2").andExpect(status().isOk()).andExpect(jsonPath("$.total").value(21))
                 .andExpect(jsonPath("$.items[0].jobId").value(21));
@@ -191,5 +252,46 @@ class QueryTests {
         read("/api/jobs?batchId=demo").andExpect(jsonPath("$.total").value(1))
                 .andExpect(jsonPath("$.items[0].batchId").value("demo"));
         read("/api/jobs?size=101").andExpect(status().isBadRequest());
+    }
+
+    @Test
+    @DisplayName("消息默认包含压测批次，过滤后总数、页内顺序与微秒精度一致")
+    void messagesKeepBenchmarkDefaultsAndPrecision() throws Exception {
+        jdbc.sql("""
+                INSERT INTO job_outbox VALUES
+                    (703, 43, 1, 'PENDING', 1, '发布失败', '2026-12-20 12:00:00.123456',
+                     '2026-12-20 12:00:01.123456', NULL, 'secret')
+                """).update();
+        read("/api/messages?size=1").andExpect(jsonPath("$.total").value(3))
+                .andExpect(jsonPath("$.items[0].messageId").value(703))
+                .andExpect(jsonPath("$.items[0].createdAt").value("2026-12-20T12:00:00.123456Z"))
+                .andExpect(jsonPath("$.items[0].batchId").value("demo"));
+        read("/api/messages?includeBenchmarks=false&size=1&page=2").andExpect(jsonPath("$.total").value(2))
+                .andExpect(jsonPath("$.items[0].messageId").value(701));
+        read("/api/messages?includeBenchmarks=false&batchId=demo").andExpect(jsonPath("$.total").value(1));
+    }
+
+    @Test
+    @DisplayName("空时间桶补零，末桶截断，记录在结束时刻不计入")
+    void overviewClipsTheLastBucketAndExcludesItsEnd() throws Exception {
+        String range = "?from=2026-12-20T15:58:30Z&to=2026-12-20T16:00:00Z";
+        read("/api/overview" + range + "&bucket=minute")
+                .andExpect(jsonPath("$.buckets.length()").value(2))
+                .andExpect(jsonPath("$.buckets[0].statusCounts.RETRY_WAIT").value(0))
+                .andExpect(jsonPath("$.buckets[1].statusCounts.RETRY_WAIT").value(1))
+                .andExpect(jsonPath("$.buckets[1].to").value("2026-12-20T16:00:00Z"))
+                .andExpect(jsonPath("$.statusCounts.SUCCESS").value(0));
+        read("/api/executions" + range).andExpect(jsonPath("$.total").value(1));
+    }
+
+    @Test
+    @DisplayName("查询错误保留 HTTP 状态和 detail 字段")
+    void errorsKeepProblemDetails() throws Exception {
+        read("/api/jobs?page=0").andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("页码从 1 开始，每页 1 至 100 条记录"));
+        read("/api/messages?from=2026-12-20T00:00:00Z&to=2026-12-20T00:00:00Z")
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.detail").value("结束时间必须晚于开始时间"));
+        read("/api/executions/99").andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.detail").value("执行不存在或明细已清理"));
     }
 }

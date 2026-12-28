@@ -56,7 +56,7 @@ async function input(name: string, value: string) {
 
 it('按名称检索全库并回到第一页，长编号完整传给执行记录', async () => {
   const router = await visit(({url, params}) => {
-    if (url === '/api/cluster') return [200, { writable: true }]
+    if (url === '/api/cluster/writable') return [200, { writable: true }]
     if (url === '/api/jobs' && !params.includeBenchmarks) {
       const found = params.page === 2 || params.page === 1 && params.keyword === '报表'
       return [200, { items: found ? [job] : [{ ...job, jobId: '1', jobName: '定时通知' }], total: params.keyword ? 1 : 21, page: params.page, size: 20 }]
@@ -83,10 +83,35 @@ it('按名称检索全库并回到第一页，长编号完整传给执行记录'
   expect(visible()).toContain('定时通知')
 })
 
+it('仅探测可写状态，探测失败后保留草稿并禁止提交，恢复后可继续编辑', async () => {
+  const requests: string[] = []
+  let available = true
+  await visit(({ url }) => {
+    requests.push(url!)
+    if (url === '/api/cluster/writable') return available ? [200, { writable: true }] : [503, {}]
+    if (url === '/api/jobs') return [200, { items: [job], total: 1 }]
+    return [404, {}]
+  })
+  expect(button('编辑').disabled).toBe(false)
+  available = false
+  await click('刷新')
+  expect(button('编辑').disabled).toBe(true)
+  expect(button('暂停').disabled).toBe(true)
+  expect(button('立即执行').disabled).toBe(true)
+  await click('新建任务')
+  await input('新任务名称', '保留的草稿')
+  expect(button('保存').disabled).toBe(true)
+  available = true
+  await click('刷新')
+  expect(button('保存').disabled).toBe(false)
+  expect(document.querySelector<HTMLInputElement>('input[aria-label="新任务名称"]')?.value).toBe('保留的草稿')
+  expect(requests).not.toContain('/api/cluster')
+})
+
 it('选用已有可用脚本，保留空参数、空格、中文和编号，默认只运行一次', async () => {
   const submitted: unknown[] = []
   await visit(({url, params, data, method}) => {
-    if (url === '/api/cluster') return [200, { writable: true }]
+    if (url === '/api/cluster/writable') return [200, { writable: true }]
     if (url === '/api/jobs') return [200, {items: [], total: 0}]
     if (url === '/api/resources' && params.readyOnly) return [200, {items:[
       {resourceId:job.jobId, fileName:'report.py', status:'READY'},
@@ -117,7 +142,7 @@ it('选用已有可用脚本，保留空参数、空格、中文和编号，默�
 it('编辑时按原编号核对已绑定的脚本，包括不在资源首页的旧文件', async () => {
   const plan = { ...job, executionMode:'PYTHON', resourceId:'9007199254740999', arguments:['一 月'] }
   await visit(({url, params}) => {
-    if (url === '/api/cluster') return [200, {writable:true}]
+    if (url === '/api/cluster/writable') return [200, {writable:true}]
     if (url === '/api/jobs') return [200, {items:[plan], total:1}]
     if (url === endpoint + '/' + job.jobId) return [200, plan]
     if (url === '/api/resources' && params.readyOnly && params.resourceId === plan.resourceId) {
@@ -137,7 +162,7 @@ it.each([true, false])('从资源中心查暂停计划，立即执行应答丢�
   }
   const submitted: string[] = []
   const router = await visit(({url, params, data}) => {
-    if (url === '/api/cluster') return [200, {writable:true}]
+    if (url === '/api/cluster/writable') return [200, {writable:true}]
     if (url === '/api/jobs' && params.resourceId === '111') return [200, {items:[{...job, enabled:false,
       executionMode:'PYTHON',resourceId:'111',arguments:['分区 A'],maxAttempts:2,timeoutSeconds:60}],total:1}]
     if (url === endpoint + '/' + job.jobId + '/run-now') {
@@ -163,7 +188,7 @@ it.each([true, false])('从资源中心查暂停计划，立即执行应答丢�
 it('新建只提交校验和修剪后的名称、规则，服务端无触发点时允许修改后提交', async () => {
   const submitted: unknown[] = []
   await visit(({method, url, data}) => {
-    if (url === '/api/cluster') return [200, { writable: true }]
+    if (url === '/api/cluster/writable') return [200, { writable: true }]
     if (url === '/api/jobs') return [200, {items: [], total: 0}]
     if (method === 'post' && url === endpoint) {
       submitted.push(JSON.parse(data))
@@ -193,7 +218,7 @@ it('新建只提交校验和修剪后的名称、规则，服务端无触发点�
 it('带入新 Cron 后保留名称，版本冲突显示最新值，人工核对后才提交新版本', async () => {
   const changes: object[] = []
   await visit(({url, method, data}) => {
-    if (url === '/api/cluster') return [200, {writable:true}]
+    if (url === '/api/cluster/writable') return [200, {writable:true}]
     if (url === '/api/jobs') return [200, {items:[job],total:1}]
     if (url === endpoint + '/' + job.jobId) {
       if (method === 'get') return [200, {...job, jobName: changes.length ? '远端新名称' : '初始名称', version: changes.length ? 4 : 2}]
@@ -221,7 +246,7 @@ it('暂停只在确认后发送计划版本，恢复采用服务端返回的下�
   const writes: string[] = []
   let row = job
   await visit(({url, method, data}) => {
-    if (url === '/api/cluster') return [200, {writable:true}]
+    if (url === '/api/cluster/writable') return [200, {writable:true}]
     if (url === '/api/jobs') return [200, {items:[row],total:1}]
     if (method === 'post' && url === endpoint + '/' + job.jobId + (row.enabled ? '/pause' : '/resume')) {
       writes.push(data)
@@ -258,7 +283,7 @@ it('管理查询尚未提供时，按调度接口的末项编号翻页，并提�
 it('断线后继续显示创建内容并禁止直接重放创建请求', async () => {
   await visit(({url}) => {
     if (url === '/api/jobs') return [200, {items:[],total:0}]
-    if (url === '/api/cluster') return [200, {writable:true}]
+    if (url === '/api/cluster/writable') return [200, {writable:true}]
     return [504, {}]
   }, '/jobs?cron=0+*+*+*+*+*')
   await input('新任务名称', '定时通知')

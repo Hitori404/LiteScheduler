@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.litescheduler.execution.mapper.ExecutionManagementMapper">
+    <sql id="snapshot">
+        SELECT execution_id, job_id, job_name, scheduled_time, status, current_attempt, next_retry_time,
+               created_at, resource_id, program_arguments, timeout_seconds, max_attempts
+        FROM job_execution
+    </sql>
+
+    <!-- 以执行编号而非偏移量翻页，期间插入新执行不影响下一页。 -->
+    <select id="listHistory" resultType="com.xq.litescheduler.execution.entity.Execution">
+        <include refid="snapshot"/>
+        WHERE job_id = #{jobId}
+        <if test="cursor != null">
+            AND execution_id &lt; #{cursor}
+        </if>
+        ORDER BY execution_id DESC LIMIT #{limit}
+    </select>
+
+    <select id="listAttempts" resultType="com.xq.litescheduler.execution.vo.AttemptVO">
+        SELECT attempt_no, claimed_at, finished_at, result, error_message,
+               executor_id, node_id, exit_code, started_at, ended_at
+        FROM job_attempt WHERE execution_id = #{executionId} ORDER BY attempt_no
+    </select>
+
+    <select id="listOutputStates"
+            resultType="com.xq.litescheduler.execution.mapper.ExecutionManagementMapper$OutputState">
+        SELECT attempt_no, collecting, reason FROM attempt_output
+        WHERE execution_id = #{executionId} ORDER BY attempt_no
+    </select>
+
+    <!-- 保留期独立于清理任务；仅失败尝试的产物标识为未完成，日志不受此标记影响。 -->
+    <select id="listOutputFiles"
+            resultType="com.xq.litescheduler.execution.mapper.ExecutionManagementMapper$OutputFile">
+        SELECT f.attempt_no, f.file_id, f.kind, f.file_name, f.size_bytes, f.preview, f.truncated,
+               (f.kind = 'ARTIFACT' AND a.result = 'FAILED') AS incomplete,
+               CASE WHEN f.expires_at &lt;= #{now} THEN 'EXPIRED' ELSE f.status END AS status, f.expires_at
+        FROM attempt_file f JOIN job_attempt a
+          ON a.execution_id = f.execution_id AND a.attempt_no = f.attempt_no
+        WHERE f.execution_id = #{executionId}
+        ORDER BY f.attempt_no, f.kind DESC, f.file_name, f.file_id
+    </select>
+
+    <!-- 取消和重试都必须等待执行器或恢复事务结束，不能跳过在途写入。 -->
+    <select id="selectForUpdate" resultType="com.xq.litescheduler.execution.entity.Execution">
+        <include refid="snapshot"/>
+        WHERE execution_id = #{executionId} FOR UPDATE
+    </select>
+
+    <!-- 已到期的执行保持原时间，避免重复请求使下一次重试变晚。 -->
+    <update id="advanceRetry">
+        UPDATE job_execution SET next_retry_time = UTC_TIMESTAMP(6)
+        WHERE execution_id = #{executionId} AND next_retry_time > UTC_TIMESTAMP(6)
+    </update>
+
+    <update id="cancelPending">
+        UPDATE job_execution SET status = 'CANCELLED', next_retry_time = NULL
+        WHERE execution_id = #{executionId} AND status IN ('WAITING', 'RETRY_WAIT')
+    </update>
+</mapper>

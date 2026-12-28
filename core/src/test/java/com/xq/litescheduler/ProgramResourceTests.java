@@ -1,14 +1,17 @@
 package com.xq.litescheduler;
 
-import com.xq.litescheduler.program.ProgramRegistry;
-import com.xq.litescheduler.executor.JobExecution;
-import com.xq.litescheduler.executor.ProgramRunner;
-import tools.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
+import com.xq.litescheduler.executor.JobExecution;
+import com.xq.litescheduler.executor.ProgramResult;
+import com.xq.litescheduler.executor.ProgramRunner;
+import com.xq.litescheduler.program.ScriptUpload;
+import com.xq.litescheduler.program.service.ProgramService;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,18 +21,24 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
 import java.nio.channels.Channels;
 import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -46,9 +55,13 @@ import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+/** 使用内存库、本地对象存储替身和临时通信通道验证脚本登记与取件。 */
 @SpringBootTest(properties = {"litescheduler.dispatch.enabled=false", "litescheduler.console.enabled=true",
         "spring.datasource.url=jdbc:h2:mem:programs;MODE=MySQL", "spring.datasource.driver-class-name=org.h2.Driver",
         "console.token=program-test", "litescheduler.programs.access-key=test-key",
@@ -65,10 +78,18 @@ class ProgramResourceTests {
     private static volatile boolean corrupt;
     private static volatile boolean rejectWrites;
     private static volatile Runnable beforeMissingResponse;
-    @Autowired JdbcClient jdbc;
-    @Autowired MockMvc http;
-    @Autowired ProgramRegistry programs;
-    @Autowired ObjectMapper json;
+    private final JdbcClient jdbc;
+    private final MockMvc http;
+    private final ProgramService programs;
+    private final ObjectMapper json;
+
+    @Autowired
+    ProgramResourceTests(JdbcClient jdbc, MockMvc http, ProgramService programs, ObjectMapper json) {
+        this.jdbc = jdbc;
+        this.http = http;
+        this.programs = programs;
+        this.json = json;
+    }
 
     @DynamicPropertySource
     static void storage(DynamicPropertyRegistry properties) throws IOException {
@@ -76,7 +97,7 @@ class ProgramResourceTests {
         storage.setExecutor(storageWorkers);
         storage.createContext("/test-programs/", exchange -> {
             try (exchange) {
-                var headers = exchange.getRequestHeaders();
+                Headers headers = exchange.getRequestHeaders();
                 String path = exchange.getRequestURI().getPath();
                 if (unavailable || rejectWrites && "PUT".equals(exchange.getRequestMethod())) {
                     exchange.sendResponseHeaders(503, -1);
@@ -85,11 +106,16 @@ class ProgramResourceTests {
                 } else if ("PUT".equals(exchange.getRequestMethod())) {
                     puts.incrementAndGet();
                     byte[] bytes = exchange.getRequestBody().readAllBytes();
-                    if (corrupt) bytes[0] ^= 1;
-                    if (!"*".equals(headers.getFirst("If-None-Match"))) exchange.sendResponseHeaders(400, -1);
-                    else {
+                    if (corrupt) {
+                        bytes[0] ^= 1;
+                    }
+                    if (!"*".equals(headers.getFirst("If-None-Match"))) {
+                        exchange.sendResponseHeaders(400, -1);
+                    } else {
                         int code = objects.putIfAbsent(path, bytes) == null ? 200 : 412;
-                        if (!losePutResponse) exchange.sendResponseHeaders(code, -1);
+                        if (!losePutResponse) {
+                            exchange.sendResponseHeaders(code, -1);
+                        }
                     }
                 } else if ("GET".equals(exchange.getRequestMethod()) && objects.containsKey(path)) {
                     byte[] bytes = objects.get(path);
@@ -137,12 +163,13 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("取件校验脚本内容并区分临时故障与资源损坏")
     void executionFetchChecksTheRegisteredBytesAndDistinguishesTemporaryFailure() throws Exception {
         http.perform(upload("report.py", UUID.randomUUID().toString(), "print(41)")
                 .header("X-Admin-Token", "program-test")).andExpect(status().isOk());
         long id = 9007199254740993L;
         Path local;
-        try (var script = programs.fetch(id)) {
+        try (ScriptUpload script = programs.fetch(id)) {
             local = script.path();
             assertThat(java.nio.file.Files.readString(local)).isEqualTo("print(41)");
         }
@@ -166,16 +193,17 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("只有监督进程明确应答才可领取")
     @org.junit.jupiter.api.Timeout(20)
     void aListeningSocketIsNotReadyUntilTheSupervisorResponds(@TempDir Path temp) throws Exception {
-        var socket = UnixDomainSocketAddress.of(temp.resolve("probe.sock"));
-        var runner = new ProgramRunner(programs, json, socket.getPath().toString());
-        try (var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+        UnixDomainSocketAddress socket = UnixDomainSocketAddress.of(temp.resolve("probe.sock"));
+        ProgramRunner runner = new ProgramRunner(programs, json, socket.getPath().toString());
+        try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(socket);
             assertThat(runner.ready()).isFalse();
             server.accept().close();
-            var answer = storageWorkers.submit(runner::ready);
-            try (var connected = server.accept()) {
+            Future<Boolean> answer = storageWorkers.submit(runner::ready);
+            try (SocketChannel connected = server.accept()) {
                 assertThat(new DataInputStream(Channels.newInputStream(connected)).readLong()).isZero();
                 Channels.newOutputStream(connected).write('R');
             }
@@ -184,28 +212,29 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("仅发送校验通过的脚本及参数并在启动前复核租约")
     @org.junit.jupiter.api.Timeout(20)
     void sendOnlyVerifiedSourceAndArgumentsAndRecheckTheLeaseBeforeLaunch(@TempDir Path temp) throws Exception {
         http.perform(upload("report.py", UUID.randomUUID().toString(), "print(42)")
                 .header("X-Admin-Token", "program-test")).andExpect(status().isOk());
-        var socket = UnixDomainSocketAddress.of(temp.resolve("runner.sock"));
-        var runner = new ProgramRunner(programs, json, socket.getPath().toString());
+        UnixDomainSocketAddress socket = UnixDomainSocketAddress.of(temp.resolve("runner.sock"));
+        ProgramRunner runner = new ProgramRunner(programs, json, socket.getPath().toString());
         assertThat(runner.ready()).isFalse();
-        var snapshot = new JobExecution(7, "日报", java.time.Instant.EPOCH, 9007199254740993L,
+        JobExecution snapshot = new JobExecution(7, "日报", java.time.Instant.EPOCH, 9007199254740993L,
                 "[\"中文 参数\", \"\"]");
         long until = System.currentTimeMillis() + 30_000;
-        try (var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+        try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(socket);
-            var work = storageWorkers.submit(() -> runner.run(snapshot, () -> until, () -> until + 1));
-            try (var connected = server.accept()) {
-                var in = new DataInputStream(Channels.newInputStream(connected));
+            Future<ProgramResult> work = storageWorkers.submit(() -> runner.run(snapshot, () -> until, () -> until + 1));
+            try (SocketChannel connected = server.accept()) {
+                DataInputStream in = new DataInputStream(Channels.newInputStream(connected));
                 assertThat(in.readLong()).isEqualTo(until);
-                var meta = json.readTree(in.readNBytes(in.readInt()));
+                JsonNode meta = json.readTree(in.readNBytes(in.readInt()));
                 assertThat(meta.size()).isEqualTo(3);
                 assertThat(meta.get("arguments")).isEqualTo(json.readTree(snapshot.programArguments()));
                 assertThat(meta.get("name").asString()).isEqualTo("report.py");
                 assertThat(in.readNBytes(meta.get("size").asInt())).isEqualTo("print(42)".getBytes(StandardCharsets.UTF_8));
-                var out = Channels.newOutputStream(connected);
+                OutputStream out = Channels.newOutputStream(connected);
                 out.write('G');
                 assertThat(in.readLong()).isEqualTo(until + 1);
                 out.write("!{\"exitCode\":23,\"startedAt\":10,\"endedAt\":12}".getBytes(StandardCharsets.UTF_8));
@@ -215,6 +244,7 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("仅允许内部管理端上传且禁止读取脚本源码")
     void onlyAnAuthenticatedAdminCanSubmitAndCoreDoesNotServeSources() throws Exception {
         String id = UUID.randomUUID().toString();
         http.perform(upload("report.py", id, "pass")).andExpect(status().isForbidden());
@@ -227,6 +257,7 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("拒绝空脚本、危险文件名和非法请求编号")
     void rejectEmptyUnsafeOrUnsupportedScriptsAndMalformedRequestIds() throws Exception {
         String id = UUID.randomUUID().toString();
         for (String name : new String[]{"x.zip", "run.sh", ".py", "main.py.txt", "../report.py",
@@ -244,9 +275,10 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("拒绝伪装成 Python 源文件的二进制内容")
     void rejectBinaryContentEvenWhenRenamedToPython() throws Exception {
-        var bytes = new ByteArrayOutputStream();
-        try (var zip = new ZipOutputStream(bytes)) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
             zip.putNextEntry(new ZipEntry("main.py"));
             zip.write("pass".getBytes(StandardCharsets.UTF_8));
         }
@@ -259,9 +291,10 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("上传准备阶段不启动进程")
     void preparationStartsNoProcess(@TempDir Path temporary) throws Exception {
         Path events = temporary.resolve("upload.jfr");
-        try (var recording = new Recording()) {
+        try (Recording recording = new Recording()) {
             recording.enable("jdk.ProcessStart").withoutStackTrace();
             recording.start();
             http.perform(upload("report.py", UUID.randomUUID().toString(), "print('report')")
@@ -275,6 +308,7 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("对象已确认缺失且修复失败时撤销就绪状态")
     void confirmedMissingObjectCannotRemainReadyAfterFailedRepair() throws Exception {
         String id = UUID.randomUUID().toString();
         http.perform(upload("main.py", id, "pass").header("X-Admin-Token", "program-test"))
@@ -291,14 +325,17 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("迟到的缺失响应不得覆盖并发修复结果")
     void aDelayedMissingResponseCannotUndoAConcurrentRepair() throws Exception {
         String id = UUID.randomUUID().toString();
-        var missing = new CountDownLatch(1);
-        var release = new CountDownLatch(1);
-        var reads = new AtomicInteger();
+        CountDownLatch missing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger reads = new AtomicInteger();
         rejectWrites = true;
         beforeMissingResponse = () -> {
-            if (reads.incrementAndGet() != 2) return;
+            if (reads.incrementAndGet() != 2) {
+                return;
+            }
             missing.countDown();
             try {
                 release.await(15, TimeUnit.SECONDS);
@@ -306,8 +343,8 @@ class ProgramResourceTests {
                 Thread.currentThread().interrupt();
             }
         };
-        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            var first = pool.submit(() -> http.perform(upload("main.py", id, "pass")
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<ResultActions> first = pool.submit(() -> http.perform(upload("main.py", id, "pass")
                     .header("X-Admin-Token", "program-test")));
             try {
                 assertThat(missing.await(10, TimeUnit.SECONDS)).isTrue();
@@ -322,6 +359,7 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("临时存储故障可重试且不撤销已有校验成功状态")
     void failuresCanBeInspectedAndATransientReplayFailureCannotUndoVerifiedSuccess() throws Exception {
         String id = UUID.randomUUID().toString();
         unavailable = true;
@@ -339,6 +377,7 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("摘要不符的对象不可使用且不能覆盖")
     void aChecksumMismatchIsNotUsableOrOverwrittenByReplay() throws Exception {
         String id = UUID.randomUUID().toString();
         corrupt = true;
@@ -351,23 +390,27 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("并发重发同一请求只登记一个对象")
     void simultaneousReplaysWithOneRequestIdReturnOneResource() throws Exception {
         String id = UUID.randomUUID().toString();
-        var start = new CyclicBarrier(6);
-        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            var results = IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
+        CyclicBarrier start = new CyclicBarrier(6);
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<String>> results = IntStream.range(0, 6).mapToObj(i -> pool.submit(() -> {
                 start.await(10, TimeUnit.SECONDS);
                 return http.perform(upload("main.py", id, "pass").header("X-Admin-Token", "program-test"))
                         .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("READY"))
                         .andReturn().getResponse().getContentAsString();
             })).toList();
             String first = results.getFirst().get(20, TimeUnit.SECONDS);
-            for (Future<String> result : results) assertThat(result.get(20, TimeUnit.SECONDS)).isEqualTo(first);
+            for (Future<String> result : results) {
+                assertThat(result.get(20, TimeUnit.SECONDS)).isEqualTo(first);
+            }
         }
         assertThat(objects).hasSize(1);
     }
 
     @Test
+    @DisplayName("丢失响应后重发仍复用原登记且拒绝内容变化")
     void recoverLostPutAndRegistrationResponsesWithoutWritingAgainOrChangingContent() throws Exception {
         String id = UUID.randomUUID().toString();
         losePutResponse = true;
@@ -385,6 +428,7 @@ class ProgramResourceTests {
     }
 
     @Test
+    @DisplayName("逐个核对脚本内容、长编号、大小边界和返回字段")
     void verifyStoredContentBeforeReturningAUniqueResourceForEachSubmission() throws Exception {
         String name = "日报.py";
         String boundary = "#".repeat(256);

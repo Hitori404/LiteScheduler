@@ -18,7 +18,7 @@ public record PublishFailure(String reason, boolean unroutable) {
      * @param failureCount 本次在内的连续发布失败次数，从 1 开始
      * @return 从当前时间起等待的毫秒数
      */
-    public int RetryDelayMillis(long failureCount) {
+    public int retryDelayMillis(long failureCount) {
         int index = (int) Math.min(failureCount, baseSeconds.length) - 1;
         if (unroutable) {
             index = baseSeconds.length - 1;
@@ -33,7 +33,7 @@ public record PublishFailure(String reason, boolean unroutable) {
      * @param failureCount 本次在内的连续发布失败次数
      * @return 本次失败需要告警时返回 true
      */
-    public boolean ShouldAlert(long failureCount) {
+    public boolean shouldAlert(long failureCount) {
         return unroutable || failureCount == 11;
     }
 }
